@@ -97,25 +97,12 @@ async def test_independent_routes_start_concurrently() -> None:
 
 
 @pytest.mark.asyncio
-async def test_finalgrade_detail_propagates_auth_error() -> None:
-    """Detail requests must also trigger Home Assistant's reauthentication flow."""
-    api = object.__new__(BesteSchuleApi)
-    api._finalgrade_detail_cache = {}
-    api.request = AsyncMock(side_effect=BesteSchuleAuthError("invalid token"))
-
-    with pytest.raises(BesteSchuleAuthError):
-        await api._fetch_finalgrade_details([{"id": 42}])
-
-
-@pytest.mark.asyncio
 async def test_fetch_overview_requests_timetable_lesson_times() -> None:
     """The current timetable must explicitly include per-lesson times."""
     api = object.__new__(BesteSchuleApi)
     api._response_cache = {}
     api._request_first_available_cached = AsyncMock(return_value={"data": []})
-    api._request_routes = AsyncMock(return_value={})
-    api._finalgrade_detail_cache = {}
-    api._fetch_finalgrade_details = AsyncMock(return_value={})
+    api._request_routes = AsyncMock(return_value={"journal_lessons": {"data": []}})
     api._fetch_grade_years = AsyncMock(return_value={})
 
     await api.fetch_overview(students={"data": [{"id": 1}]})
@@ -199,9 +186,9 @@ async def test_setup_snapshot_avoids_redundant_student_requests() -> None:
     api = object.__new__(BesteSchuleApi)
     api.fetch_students = AsyncMock()
     api._request_first_available_cached = AsyncMock(return_value={"data": []})
-    api._request_routes = AsyncMock(return_value={"grades": {"data": []}})
-    api._finalgrade_detail_cache = {}
-    api._fetch_finalgrade_details = AsyncMock(return_value={})
+    api._request_routes = AsyncMock(
+        return_value={"grades": {"data": []}, "journal_lessons": {"data": []}}
+    )
     api._fetch_grade_years = AsyncMock(return_value={})
     student = {"id": 1}
     data = await api.fetch_overview(student, {"data": [student]})
@@ -216,14 +203,12 @@ async def test_history_reuses_completed_years_and_current_data(monkeypatch) -> N
     monkeypatch.setattr(api_module, "_current_year_id", lambda years: 2)
     api = object.__new__(BesteSchuleApi)
     api._historical_year_cache = {}
+    api._historical_retry_after = {}
     api._request_first_available = AsyncMock(return_value={"data": []})
-    api._finalgrade_detail_cache = {}
-    api._fetch_finalgrade_details = AsyncMock(return_value={})
     years = {"data": [{"id": 1}, {"id": 2}]}
     current = {
         "grades": {"data": [{"value": "62"}]},
         "finalgrades": {"data": []},
-        "finalgrade_details": {},
     }
     first = await api._fetch_grade_years(years, {"filter[student]": 1}, current=current)
     assert first["2"]["grades"] == current["grades"]
@@ -239,16 +224,16 @@ async def test_history_reuses_completed_years_and_current_data(monkeypatch) -> N
 async def test_rate_limited_postcheck_keeps_setup_but_hides_unverified_grades() -> None:
     api = object.__new__(BesteSchuleApi)
     api._historical_year_cache = {}
+    api._historical_retry_after = {}
     api.fetch_students = AsyncMock(side_effect=BesteSchuleRateLimitError(60))
     api._request_first_available_cached = AsyncMock(return_value={"data": []})
     api._request_routes = AsyncMock(
         return_value={
+            "journal_lessons": {"data": []},
             "grades": {"data": [{"value": "2"}]},
             "finalgrades": {"data": [{"student_id": 1, "value_calc": "2"}]},
         }
     )
-    api._finalgrade_detail_cache = {}
-    api._fetch_finalgrade_details = AsyncMock(return_value={})
     api._fetch_grade_years = AsyncMock(return_value={})
     student = {"id": 1}
     data = await api.fetch_overview(student, {"data": [student]})
@@ -258,181 +243,115 @@ async def test_rate_limited_postcheck_keeps_setup_but_hides_unverified_grades() 
     api.fetch_students.assert_awaited_once()
 
 
-def _detail_api():
+def _new_api():
     api = object.__new__(BesteSchuleApi)
-    api._finalgrade_detail_cache = {}
-    api._api_url = "https://example.test/api"
-    api._rate_limit = {}
+    api._response_cache = {}
+    api._historical_year_cache = {}
+    api._historical_retry_after = {}
     return api
 
 
 @pytest.mark.asyncio
-async def test_finalgrade_cache_stays_fresh_for_24_hours_and_recovers(monkeypatch):
-    from custom_components.beste_schule import api as api_module
+async def test_pagination_fetches_pages_and_rejects_partial_results():
+    api = _new_api()
+    page1 = {"data": [{"id": 1}], "meta": {"current_page": 1, "last_page": 2}}
+    page2 = {"data": [{"id": 2}], "meta": {"current_page": 2, "last_page": 2}}
+    api.request = AsyncMock(side_effect=[page1, page2])
+    response = await api._request_paginated(("grades", {"per_page": 250}))
+    assert response["data"] == [{"id": 1}, {"id": 2}]
+    assert api.request.await_args.kwargs["params"]["page"] == 2
+    api.request = AsyncMock(side_effect=[page1, BesteSchuleRateLimitError(60)])
+    assert (await api._request_paginated(("grades", {})))["rate_limited"]
 
-    api = _detail_api()
-    now = [100.0]
-    monkeypatch.setattr(api_module.time, "monotonic", lambda: now[0])
-    original = {
-        "data": {"id": 42, "student_id": 1, "calculation_rule": "So_sum/So_count"}
-    }
-    changed = {
-        "data": {"id": 42, "student_id": 1, "calculation_rule": "Ka_sum/Ka_count"}
+
+@pytest.mark.asyncio
+async def test_multiple_historical_years_batched_by_interval(monkeypatch):
+    from custom_components.beste_schule import api as module
+
+    monkeypatch.setattr(module, "_current_year_id", lambda years: 3)
+    api = _new_api()
+    years = {
+        "data": [
+            {"id": 1, "intervals": [{"id": 11}]},
+            {"id": 2, "intervals": [{"id": 22}]},
+            {"id": 3, "intervals": [{"id": 33}]},
+        ]
     }
     api.request = AsyncMock(
-        side_effect=[original, BesteSchuleRateLimitError(60), changed]
+        side_effect=[
+            {
+                "data": [
+                    {"id": 1, "collection": {"interval_id": 11}},
+                    {"id": 2, "collection": {"interval_id": 22}},
+                ]
+            },
+            {"data": [{"id": 3, "interval_id": 11}, {"id": 4, "interval_id": 22}]},
+        ]
     )
-    items = [{"id": 42}]
-    assert await api._fetch_finalgrade_details(items, student_id=1) == {"42": original}
-    now[0] += 23 * 3600
-    assert await api._fetch_finalgrade_details(items, student_id=1) == {"42": original}
-    api.request.assert_awaited_once()
-    now[0] += 8 * 3600
-    stale = await api._fetch_finalgrade_details(items, student_id=1)
-    assert stale == {"42": original}
-    stale["42"]["data"]["calculation_rule"] = "mutated"
-    assert api._finalgrade_detail_cache[("1", "42")] == (100.0, original)
-    assert await api._fetch_finalgrade_details(items, student_id=1) == {"42": changed}
+    current = {"grades": {"data": []}, "finalgrades": {"data": []}}
+    result = await api._fetch_grade_years(
+        years, {"filter[student]": 1}, current=current
+    )
+    assert result["1"]["grades"]["data"][0]["id"] == 1
+    assert result["2"]["finalgrades"]["data"][0]["id"] == 4
+    assert result["3"]["grades"] == current["grades"]
+    assert api.request.await_count == 2
+    assert all(
+        c.kwargs["params"]["filter[year]"] == "1,2" for c in api.request.await_args_list
+    )
+    await api._fetch_grade_years(years, {"filter[student]": 1}, current=current)
+    assert api.request.await_count == 2
 
 
 @pytest.mark.asyncio
-async def test_finalgrade_cache_is_student_scoped_and_never_used_for_auth_error(
-    monkeypatch,
-):
-    from custom_components.beste_schule import api as api_module
+async def test_normal_poll_has_no_detail_or_duplicate_journal_requests(monkeypatch):
+    from custom_components.beste_schule import api as module
 
-    api = _detail_api()
-    monkeypatch.setattr(api_module.time, "monotonic", lambda: 200_000.0)
-    original = {"data": {"id": 42, "student_id": 1}}
-    api._finalgrade_detail_cache[("1", "42")] = (0, original)
-    api.request = AsyncMock(
-        side_effect=[BesteSchuleRateLimitError(60), BesteSchuleAuthError("401")]
-    )
-    result = await api._fetch_finalgrade_details([{"id": 42}], student_id=2)
-    assert result["42"]["rate_limited"]
-    with pytest.raises(BesteSchuleAuthError):
-        await api._fetch_finalgrade_details([{"id": 42}], student_id=1)
+    monkeypatch.setattr(module, "_current_year_id", lambda years: 1)
+    api = _new_api()
+    student = {"id": 1}
 
+    async def request(route, params=None):
+        if route == "students":
+            return {"data": [student]}
+        if route == "years":
+            return {"data": [{"id": 1}]}
+        if route == "finalgrades":
+            return {
+                "data": [
+                    {
+                        "id": 42,
+                        "calculation_for": "student",
+                        "calculation_rule": "So_sum/So_count",
+                    }
+                ]
+            }
+        return {"data": []}
 
-@pytest.mark.asyncio
-async def test_finalgrade_cache_rejects_mismatched_response(monkeypatch):
-    from custom_components.beste_schule import api as api_module
-
-    api = _detail_api()
-    monkeypatch.setattr(api_module.time, "monotonic", lambda: 200_000.0)
-    api._finalgrade_detail_cache[("1", "42")] = (
-        0,
-        {"data": {"id": 42, "student_id": 1}},
-    )
-    api.request = AsyncMock(return_value={"data": {"id": 42, "student_id": 2}})
-    result = await api._fetch_finalgrade_details([{"id": 42}], student_id=1)
-    assert _is_error_response(result["42"])
-    assert ("1", "42") not in api._finalgrade_detail_cache
-
-
-def _pending_snapshot():
-    return {
-        "finalgrades": {
-            "data": [{"id": 42, "student_id": 1}, {"id": 43, "student_id": 1}]
-        },
-        "finalgrade_details": {
-            "42": {"error": "429", "rate_limited": True},
-            "43": {"data": {"id": 43}},
-            "44": {"error": "429", "rate_limited": True},
-        },
-        "grades": {"data": [{"value": "3"}]},
+    api.request = AsyncMock(side_effect=request)
+    await api.fetch_overview(student, {"data": [student]})
+    api.request.reset_mock()
+    # Simulate the following 15-minute poll, not an immediate refresh.
+    api._response_cache = {
+        k: (timestamp - 900, value)
+        for k, (timestamp, value) in api._response_cache.items()
     }
-
-
-@pytest.mark.asyncio
-async def test_targeted_retry_only_requests_missing_listed_details():
-    from custom_components.beste_schule.api import has_pending_finalgrade_details
-
-    api = _detail_api()
-    api.fetch_students = AsyncMock(return_value={"data": [{"id": 1}]})
-    api.request = AsyncMock(return_value={"data": {"id": 42, "student_id": 1}})
-    data = _pending_snapshot()
-    assert has_pending_finalgrade_details(data)
-    updated = await api.retry_finalgrade_details(data, {"id": 1})
-    api.request.assert_awaited_once_with("finalgrades/42")
-    assert updated["grades"] == data["grades"]
-    assert updated["finalgrade_details"]["42"] == {"data": {"id": 42, "student_id": 1}}
-    assert not has_pending_finalgrade_details(updated)
-    assert has_pending_finalgrade_details(data)
-
-
-@pytest.mark.asyncio
-async def test_targeted_retry_does_not_publish_when_student_switches():
-    api = _detail_api()
-    api.fetch_students = AsyncMock(
-        side_effect=[{"data": [{"id": 1}]}, {"data": [{"id": 2}]}]
+    await api.fetch_overview(student)
+    routes = [c.args[0] for c in api.request.await_args_list]
+    assert sorted(routes) == sorted(
+        [
+            "students",
+            "students",
+            "grades",
+            "finalgrades",
+            "journal/lessons",
+            "journal/day-student",
+            "time-tables/current",
+            "substitution-plans/days",
+        ]
     )
-    api.request = AsyncMock(return_value={"data": {"id": 42}})
-    with pytest.raises(BesteSchuleApiError, match="changed students"):
-        await api.retry_finalgrade_details(_pending_snapshot(), {"id": 1})
-    assert not api._finalgrade_detail_cache
-
-
-@pytest.mark.asyncio
-async def test_targeted_retry_rolls_back_on_throttled_ownership_check():
-    api = _detail_api()
-    api.fetch_students = AsyncMock(
-        side_effect=[{"data": [{"id": 1}]}, BesteSchuleRateLimitError(60)]
+    assert len(routes) == 8
+    day = next(
+        c for c in api.request.await_args_list if c.args[0] == "journal/day-student"
     )
-    api.request = AsyncMock(return_value={"data": {"id": 42}})
-    with pytest.raises(BesteSchuleRateLimitError):
-        await api.retry_finalgrade_details(_pending_snapshot(), {"id": 1})
-    assert not api._finalgrade_detail_cache
-
-
-def test_retry_delay_respects_shared_cooldown(monkeypatch):
-    from custom_components.beste_schule import api as api_module
-
-    api = _detail_api()
-    monkeypatch.setattr(api_module.time, "monotonic", lambda: 100.0)
-    api._rate_limit[api._api_url] = 220.0
-    assert api.rate_limit_retry_delay == 121
-    api._rate_limit.clear()
-    assert api.rate_limit_retry_delay == 5
-
-
-@pytest.mark.asyncio
-async def test_coordinator_retries_details_without_resetting_polling(monkeypatch):
-    from types import SimpleNamespace
-    from unittest.mock import Mock
-    from custom_components.beste_schule import coordinator as module
-
-    cancel = Mock()
-    schedule = Mock(return_value=cancel)
-    monkeypatch.setattr(module, "async_call_later", schedule)
-    coordinator = object.__new__(module.BesteSchuleDataUpdateCoordinator)
-    coordinator.hass = Mock()
-    coordinator._detail_retry_stopped = False
-    coordinator._detail_retry_enabled = True
-    coordinator._cancel_detail_retry = None
-    coordinator._refresh_lock = asyncio.Lock()
-    coordinator.last_update_success = True
-    coordinator.student = {"id": 1}
-    coordinator.data = _pending_snapshot()
-    updated = _pending_snapshot()
-    updated["finalgrade_details"]["42"] = {"data": {"id": 42}}
-    coordinator.api = SimpleNamespace(
-        rate_limit_retry_delay=61,
-        retry_finalgrade_details=AsyncMock(
-            side_effect=[BesteSchuleRateLimitError(60), updated]
-        ),
-    )
-    coordinator.async_update_listeners = Mock()
-    coordinator.async_set_updated_data = Mock()
-    coordinator._schedule_detail_retry()
-    schedule.assert_called_once_with(
-        coordinator.hass, 61, coordinator._async_retry_details
-    )
-    await coordinator._async_retry_details(None)
-    assert schedule.call_count == 2
-    coordinator.async_update_listeners.assert_not_called()
-    await coordinator._async_retry_details(None)
-    assert coordinator.data == updated
-    coordinator.async_update_listeners.assert_called_once()
-    coordinator.async_set_updated_data.assert_not_called()
-    assert schedule.call_count == 2
+    assert day.kwargs["params"] == {"filter[student]": 1}
