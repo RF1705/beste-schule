@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.0-beta.3 - 2026-12-23
+
+- Ignore non-numeric assessments such as `-` and `bestanden` in traditional grade averages while keeping ambiguous numeric values blocked.
+- Wait for relevant final-grade rule responses before calculating local averages; retain the weighted fallback only when the rule requests completed without a usable API rule.
+
 ## 1.1.0-beta.2 - 2026-12-23
 
 - Configure percentage grading per school year, expose a separate percentage average sensor and retain historic school grades.

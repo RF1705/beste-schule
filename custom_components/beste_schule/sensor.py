@@ -202,6 +202,16 @@ def _grade_text(item: Any) -> str | None:
     return f"{int(number)}{tendency if tendency in ('+', '-') else ''}"
 
 
+def _is_text_assessment(value: Any) -> bool:
+    """Distinguish non-numeric assessments from ambiguous numeric grades."""
+    if isinstance(value, dict):
+        for key in ("value", "grade", "name"):
+            if value.get(key) is not None:
+                return _is_text_assessment(value[key])
+        return False
+    return isinstance(value, str) and not re.search(r"[\d%]", value)
+
+
 def _unsupported_grades(data: dict[str, Any], subject: str) -> list[Any]:
     """Return nonempty values not safely readable as traditional grades."""
     return [
@@ -211,6 +221,7 @@ def _unsupported_grades(data: dict[str, Any], subject: str) -> list[Any]:
         and _subject_name(item) == subject
         and item.get("value") not in (None, "")
         and _parse_grade(item["value"]) is None
+        and not _is_text_assessment(item["value"])
     ]
 
 
@@ -373,6 +384,8 @@ def _formula_average(
     if _unsupported_grades(data, subject):
         return None, None, {}
     variables = _grade_formula_variables(data, subject)
+    if _finalgrade_rules_pending(data, subject):
+        return None, None, variables
     rule = _subject_calculation_rule(data, subject) or _fallback_calculation_rule(
         variables
     )
@@ -383,6 +396,30 @@ def _formula_average(
     except (ValueError, ZeroDivisionError):
         return None, rule, variables
     return (value if 1 <= value <= 6 else None), rule, variables
+
+
+def _finalgrade_rules_pending(data: dict[str, Any], subject: str) -> bool:
+    """Only permit local calculations after relevant API rule requests complete."""
+    finalgrades = data.get("finalgrades")
+    items = finalgrades.get("data") if isinstance(finalgrades, dict) else finalgrades
+    if not isinstance(items, list):
+        return True
+    details = data.get("finalgrade_details")
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if _subject_name(item) not in (subject, None):
+            continue
+        if item.get("id") is None:
+            continue
+        response = details.get(str(item["id"])) if isinstance(details, dict) else None
+        if (
+            not isinstance(response, dict)
+            or response.get("error")
+            or not isinstance(response.get("data"), dict)
+        ):
+            return True
+    return False
 
 
 def _subject_calculation_rule(data: dict[str, Any], subject: str) -> str | None:
@@ -1367,7 +1404,15 @@ class BesteSchuleGradeAverageSensor(
                 else "unavailable"
             ),
             "calculation_rule": calculation_rule,
-            "calculation_rule_source": "api" if api_rule is not None else "fallback",
+            "calculation_rule_source": (
+                "pending"
+                if _finalgrade_rules_pending(data, self._subject)
+                else "api"
+                if api_rule is not None
+                else "fallback"
+                if calculation_rule is not None
+                else None
+            ),
             "formula_result": (
                 round(formula_average, 2) if formula_average is not None else None
             ),
