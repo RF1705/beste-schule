@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.0-beta.4 - 2026-12-23
+
+- Cache final-grade calculation details for at least 24 hours with staggered expiry and retain successful responses on transient errors.
+- Retry rate-limited missing details after the shared cooldown instead of waiting for the next regular poll; log API throttling at debug level.
+
 ## 1.1.0-beta.3 - 2026-12-23
 
 - Ignore non-numeric assessments such as `-` and `bestanden` in traditional grade averages while keeping ambiguous numeric values blocked.

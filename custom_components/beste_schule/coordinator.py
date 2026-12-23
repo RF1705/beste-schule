@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from datetime import timedelta
+from collections.abc import Callable
+from datetime import datetime, timedelta
 from typing import Any
 
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import BesteSchuleApi, BesteSchuleApiError, BesteSchuleAuthError
+from .api import (
+    BesteSchuleApi,
+    BesteSchuleApiError,
+    BesteSchuleAuthError,
+    BesteSchuleRateLimitError,
+    has_pending_finalgrade_details,
+)
 from .const import DOMAIN
 from .entity import student_id_from_data
 
@@ -34,6 +43,10 @@ class BesteSchuleDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             update_interval=timedelta(minutes=15),
         )
         self.api = api
+        self._refresh_lock = asyncio.Lock()
+        self._cancel_detail_retry: Callable[[], None] | None = None
+        self._detail_retry_stopped = False
+        self._detail_retry_enabled = False
         self.student = student
         self.students = students
         self.student_id = (
@@ -54,6 +67,10 @@ class BesteSchuleDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch data from beste.schule."""
+        async with self._refresh_lock:
+            return await self._fetch_overview()
+
+    async def _fetch_overview(self) -> dict[str, Any]:
         try:
             data = await self.api.fetch_overview(self.student, self.students)
             self.students = None
@@ -69,6 +86,76 @@ class BesteSchuleDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.timetable_generated_cache.clear()
         self.timetable_card_cache.clear()
         return data
+
+    @callback
+    def _async_refresh_finished(self) -> None:
+        """Arrange a targeted retry after a normal refresh."""
+        self._schedule_detail_retry()
+
+    @callback
+    def async_start_detail_retries(self) -> None:
+        """Enable retries only once all config-entry platforms are set up."""
+        self._detail_retry_enabled = True
+        self._schedule_detail_retry()
+
+    @callback
+    def _schedule_detail_retry(self) -> None:
+        if self._cancel_detail_retry is not None:
+            self._cancel_detail_retry()
+            self._cancel_detail_retry = None
+        if (
+            self._detail_retry_stopped
+            or not self._detail_retry_enabled
+            or not self.last_update_success
+            or not self.student
+            or self.student.get("id") is None
+            or not isinstance(self.data, dict)
+            or not has_pending_finalgrade_details(self.data)
+        ):
+            return
+        self._cancel_detail_retry = async_call_later(
+            self.hass, self.api.rate_limit_retry_delay, self._async_retry_details
+        )
+
+    async def _async_retry_details(self, _now: datetime) -> None:
+        """Retry missing details without resetting the normal polling interval."""
+        self._cancel_detail_retry = None
+        async with self._refresh_lock:
+            if self._cancel_detail_retry is not None:
+                # A normal refresh already scheduled a newer retry.
+                return
+            if (
+                self._detail_retry_stopped
+                or not self.last_update_success
+                or not self.student
+                or not has_pending_finalgrade_details(self.data)
+            ):
+                return
+            try:
+                updated = await self.api.retry_finalgrade_details(
+                    self.data, self.student
+                )
+            except BesteSchuleRateLimitError:
+                self._schedule_detail_retry()
+                return
+            except BesteSchuleApiError:
+                # The next normal refresh handles authentication and ownership.
+                LOGGER.debug("Targeted finalgrade detail retry interrupted")
+                return
+            if self._detail_retry_stopped:
+                return
+            if updated != self.data:
+                self.data = updated
+                self.async_update_listeners()
+            self._schedule_detail_retry()
+
+    async def async_shutdown(self) -> None:
+        """Cancel pending detail retries together with normal coordinator polling."""
+        self._detail_retry_stopped = True
+        if self._cancel_detail_retry is not None:
+            self._cancel_detail_retry()
+            self._cancel_detail_retry = None
+        await super().async_shutdown()
 
     def unique_id_prefix(self, entry_id: str) -> str:
         """Return the entity unique id prefix for this child."""
