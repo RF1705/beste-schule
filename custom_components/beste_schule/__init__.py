@@ -7,7 +7,7 @@ from typing import Any
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
@@ -17,6 +17,7 @@ from .api import BesteSchuleApi, BesteSchuleApiError, BesteSchuleAuthError
 from .const import (
     CONF_MIGRATE_STUDENT_IDS,
     CONF_SCHOOL_NAME,
+    CONF_STUDENT_IDS,
     CONF_TOKEN,
     DEFAULT_API_URL,
     DOMAIN,
@@ -35,6 +36,32 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     students = await _fetch_students(api)
     student_items = _student_items(students)
+    expected_ids = entry.data.get(CONF_STUDENT_IDS)
+    if expected_ids is None:
+        # Preserve a previously registered single child when upgrading.
+        prefix = f"{entry.entry_id}:"
+        registered_ids = {
+            identifier.removeprefix(prefix)
+            for device in dr.async_entries_for_config_entry(
+                dr.async_get(hass), entry.entry_id
+            )
+            for domain, identifier in device.identifiers
+            if domain == DOMAIN
+            and identifier.startswith(prefix)
+            and identifier != f"{prefix}student"
+        }
+        if len(registered_ids) == 1:
+            expected_ids = sorted(registered_ids)
+    if expected_ids:
+        student_items = [
+            student
+            for student in student_items
+            if str(student.get("id")) in expected_ids
+        ]
+        if {str(student.get("id")) for student in student_items} != set(expected_ids):
+            raise ConfigEntryNotReady(
+                "The beste.schule account currently does not expose all configured students; refusing to switch children"
+            )
     if not student_items:
         student_items = [None]
 
@@ -52,6 +79,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             hass,
             entry,
             [coordinator.student_id for coordinator in coordinators],
+        )
+
+    resolved_ids = [
+        coordinator.student_id
+        for coordinator in coordinators
+        if coordinator.student_id != "student"
+    ]
+    if resolved_ids and entry.data.get(CONF_STUDENT_IDS) != resolved_ids:
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_STUDENT_IDS: resolved_ids}
         )
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinators
@@ -93,7 +130,7 @@ def _async_update_device_info(
     device_registry = dr.async_get(hass)
     student_id = coordinator.student_id
     identifier = f"{entry.entry_id}:{student_id}"
-    device = device_registry.async_get_device(identifiers={(DOMAIN, identifier)})
+    device = _entry_device(device_registry, entry.entry_id, identifier)
     if device is None:
         return
 
@@ -102,6 +139,35 @@ def _async_update_device_info(
         manufacturer="beste.schule",
         model=school_name,
     )
+
+
+def _entry_device(registry, entry_id: str, identifier: str):
+    """Find a device within its own config entry without a global lookup."""
+    return next(
+        (
+            device
+            for device in dr.async_entries_for_config_entry(registry, entry_id)
+            if (DOMAIN, identifier) in device.identifiers
+        ),
+        None,
+    )
+
+
+async def async_remove_config_entry_device(
+    hass: HomeAssistant, entry: ConfigEntry, device: dr.DeviceEntry
+) -> bool:
+    """Allow removal of obsolete devices, but never an active child."""
+    configured_ids = entry.data.get(CONF_STUDENT_IDS)
+    if not configured_ids:
+        return False
+    active = {
+        (DOMAIN, f"{entry.entry_id}:{student_id}") for student_id in configured_ids
+    }
+    prefix = f"{entry.entry_id}:"
+    return any(
+        domain == DOMAIN and identifier.startswith(prefix)
+        for domain, identifier in device.identifiers
+    ) and not bool(active & device.identifiers)
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -155,9 +221,7 @@ async def _async_migrate_student_identifiers(
                 )
 
         device_registry = dr.async_get(hass)
-        device = device_registry.async_get_device(
-            identifiers={(DOMAIN, entry.entry_id)}
-        )
+        device = _entry_device(device_registry, entry.entry_id, entry.entry_id)
         if device is not None:
             device_registry.async_update_device(
                 device.id,

@@ -29,6 +29,7 @@ Diese Custom Integration verbindet Home Assistant über einen Personal Access To
 - Sensor für die Klasse
 - Stundenplan-JSON-Sensor für `fabel-smith/stundenplan-card`
 - Optionen zum Aktivieren oder Deaktivieren der Kalender und der Hausaufgaben-To-do-Liste
+- Optionale Anzeige der Notentendenz (`2+`, `3-`) in den Attributen `classwork_grades_text` und `other_grades_text` der Notensensoren; Durchschnitte bleiben unverändert
 - Übersetzungen für Deutsch, Englisch, Türkisch, Polnisch und weitere gängige Home-Assistant-Sprachen
 - Unterstützung für mehrere Kinder innerhalb eines beste.schule-Kontos
 
@@ -90,6 +91,12 @@ Die Integration erstellt derzeit:
 - `number`: Wochenoffset für kompatible Stundenplan-Karten
 - `sensor`: Notendurchschnitt pro Fach
 
+### Benachrichtigung über geänderte Noten
+
+Jedes Kind besitzt einen Sensor „Noten Fingerabdruck“ (`*_noten_fingerabdruck`). Sein Zustand ändert sich bei einer neuen, geänderten oder entfernten Einzelbewertung, auch wenn der Durchschnitt gleich bleibt. Die Reihenfolge der API-Ergebnisse ist unerheblich. Bei einer Automation sollten Übergänge von oder zu `unknown`/`unavailable` ausgeschlossen werden. Der Fingerabdruck bezieht sich auf die aktuell vom Noten-Endpunkt gelieferten Bewertungen; beim Schuljahreswechsel kann er sich ebenfalls ändern.
+
+Bewertungen außerhalb der Notenskala 1–6 werden nicht als Schulnoten interpretiert. Der Durchschnitt bleibt bei nicht sicher interpretierbaren Bewertungen `unknown`. Rohwerte stehen unter `unsupported_grades`; bei eindeutig mit `%` gekennzeichneten Werten zusätzlich unter `percentages` und `percent_average_unweighted` (ungewichteter Prozentdurchschnitt, keine umgerechnete Schulnote).
+
 ### Beispiel: Notenübersicht im Dashboard
 
 Die Notendurchschnitt-Sensoren lassen sich mit
@@ -141,6 +148,8 @@ Alte Test-Entitäten aus frühen Versionen können nach einem Update in der Enti
 ### Mehrere Kinder
 
 Ab Version `0.6` kann ein beste.schule-Token getrennte Home-Assistant-Geräte für mehrere Kinder desselben Kontos erstellen. Jedes Kind erhält eigene Kalender, Sensoren und eine eigene Hausaufgaben-To-do-Liste.
+
+Die Integration speichert die beim Einrichten erkannten Schüler-IDs. Liefert ein Eltern-Token vorübergehend nur ein anderes Kind, wird der Abruf nicht diesem Kind zugeordnet. Ein Schüler-Token pro Kind bleibt die empfohlene Alternative, falls die API eines Elternkontos nicht alle Kinder gleichzeitig bereitstellt. Für nachträglich hinzugefügte Kinder ist ggf. ein zusätzlicher Integrationseintrag erforderlich. Die Integration kann weder den in der App gewählten Schüler wechseln noch die serverseitige Filterung erzwingen. Überzählige, nicht mehr konfigurierte Geräte können über Home Assistant entfernt werden.
 
 ## Roadmap
 

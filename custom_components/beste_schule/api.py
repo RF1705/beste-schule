@@ -130,13 +130,21 @@ class BesteSchuleApi:
         homework_range_end = dt_util.now().date() + timedelta(days=21)
 
         async def resolve_students() -> Any:
+            # Refresh the account context instead of trusting the setup snapshot.
+            if student is not None and student.get("id") is not None:
+                current = await self.fetch_students()
+                if str(student["id"]) not in _student_ids(current):
+                    raise BesteSchuleApiError(
+                        "The configured student is not currently exposed by the account"
+                    )
+                return current
             if _student_count(students) > 0:
                 return students
             return await self._request_first_available(("students", None))
 
+        data["students"] = await resolve_students()
         (
             data["school"],
-            data["students"],
             data["years"],
             data["time_tables_current"],
             data["substitution_days"],
@@ -146,7 +154,6 @@ class BesteSchuleApi:
                 cache_key="school",
                 max_age=SCHOOL_METADATA_CACHE_SECONDS,
             ),
-            resolve_students(),
             self._request_first_available_cached(
                 ("years", None),
                 cache_key="years",
@@ -278,6 +285,12 @@ class BesteSchuleApi:
             student_filter,
         )
         if student is not None:
+            if student.get("id") is not None and str(student["id"]) not in _student_ids(
+                await self.fetch_students()
+            ):
+                raise BesteSchuleApiError(
+                    "The account changed students while refreshing"
+                )
             _filter_overview_for_student(data, student)
         return data
 
@@ -454,6 +467,20 @@ def _first_student_id(students: Any) -> int | str | None:
     return None
 
 
+def _student_ids(response: Any) -> set[str]:
+    """Return explicit student identifiers from the students endpoint."""
+    data = _response_data(response)
+    if isinstance(data, dict):
+        data = [data]
+    if not isinstance(data, list):
+        return set()
+    return {
+        str(item["id"])
+        for item in data
+        if isinstance(item, dict) and item.get("id") is not None
+    }
+
+
 def _student_count(students: Any) -> int:
     """Return the number of students in a students API response."""
     if isinstance(students, dict):
@@ -524,14 +551,33 @@ def _filter_overview_for_student(data: dict[str, Any], student: dict[str, Any]) 
         "grades",
         "finalgrades",
     ):
-        _filter_data_list(data.get(key), student_context)
+        if key in ("grades", "finalgrades") and _only_other_students(
+            data.get(key), student_context
+        ):
+            data[key] = {"error": "API returned records for a different student"}
+        else:
+            _filter_data_list(data.get(key), student_context)
     grade_years = data.get("grade_years")
     if isinstance(grade_years, dict):
         for year_data in grade_years.values():
             if not isinstance(year_data, dict):
                 continue
             for key in ("grades", "finalgrades"):
-                _filter_data_list(year_data.get(key), student_context)
+                if _only_other_students(year_data.get(key), student_context):
+                    year_data[key] = {
+                        "error": "API returned records for a different student"
+                    }
+                else:
+                    _filter_data_list(year_data.get(key), student_context)
+
+
+def _only_other_students(value: Any, student: dict[str, Any]) -> bool:
+    """Detect an explicitly mismatched nonempty result, not a genuine empty list."""
+    items = _response_data(value)
+    if not isinstance(items, list):
+        return False
+    ids = {_item_student_id(item) for item in items}
+    return bool(ids) and None not in ids and str(student.get("id")) not in ids
 
 
 def _student_context_with_groups(
