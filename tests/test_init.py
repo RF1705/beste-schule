@@ -53,3 +53,17 @@ async def test_only_obsolete_student_device_can_be_removed() -> None:
     assert not await beste_schule.async_remove_config_entry_device(None, entry, active)
     assert await beste_schule.async_remove_config_entry_device(None, entry, obsolete)
     assert not await beste_schule.async_remove_config_entry_device(None, entry, other)
+
+
+@pytest.mark.asyncio
+async def test_setup_does_not_treat_rate_limit_as_missing_student() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from homeassistant.exceptions import ConfigEntryNotReady
+    from custom_components.beste_schule.api import BesteSchuleRateLimitError
+
+    api = SimpleNamespace(
+        fetch_students=AsyncMock(side_effect=BesteSchuleRateLimitError(60))
+    )
+    with pytest.raises(ConfigEntryNotReady, match="429"):
+        await beste_schule._fetch_students(api)

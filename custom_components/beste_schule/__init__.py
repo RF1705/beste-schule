@@ -13,7 +13,12 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from .api import BesteSchuleApi, BesteSchuleApiError, BesteSchuleAuthError
+from .api import (
+    BesteSchuleApi,
+    BesteSchuleApiError,
+    BesteSchuleAuthError,
+    BesteSchuleRateLimitError,
+)
 from .const import (
     CONF_MIGRATE_STUDENT_IDS,
     CONF_SCHOOL_NAME,
@@ -29,11 +34,15 @@ from .entity import school_name_from_data
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up beste.schule from a config entry."""
-    api = BesteSchuleApi(
-        hass,
-        DEFAULT_API_URL,
-        entry.data[CONF_TOKEN],
-    )
+    # Keep successful caches during Home Assistant's setup retries, scoped to
+    # the config entry and token. Never reuse an API instance after token changes.
+    pending = hass.data.setdefault(f"{DOMAIN}_pending_setup", {})
+    token = entry.data[CONF_TOKEN]
+    cached = pending.get(entry.entry_id)
+    if cached is None or cached[0] != token:
+        cached = (token, BesteSchuleApi(hass, DEFAULT_API_URL, token))
+        pending[entry.entry_id] = cached
+    api = cached[1]
     students = await _fetch_students(api)
     student_items = _student_items(students)
     expected_ids = entry.data.get(CONF_STUDENT_IDS)
@@ -98,6 +107,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     for coordinator in coordinators:
         _async_update_device_info(hass, entry, coordinator)
+    pending.pop(entry.entry_id, None)
     return True
 
 
@@ -272,6 +282,8 @@ async def _fetch_students(api: BesteSchuleApi) -> Any:
         return await api.fetch_students()
     except BesteSchuleAuthError as err:
         raise ConfigEntryAuthFailed(str(err)) from err
+    except BesteSchuleRateLimitError as err:
+        raise ConfigEntryNotReady(str(err)) from err
     except BesteSchuleApiError:
         return None
 

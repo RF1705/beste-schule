@@ -97,6 +97,10 @@ Jedes Kind besitzt einen Sensor „Noten Fingerabdruck“ (`*_noten_fingerabdruc
 
 Bewertungen außerhalb der Notenskala 1–6 werden nicht als Schulnoten interpretiert. Der Durchschnitt bleibt bei nicht sicher interpretierbaren Bewertungen `unknown`. Rohwerte stehen unter `unsupported_grades`; bei eindeutig mit `%` gekennzeichneten Werten zusätzlich unter `percentages` und `percent_average_unweighted` (ungewichteter Prozentdurchschnitt, keine umgerechnete Schulnote).
 
+### Prozentbewertungen
+
+Unter **Einstellungen → Geräte & Dienste → beste.schule → Konfigurieren** lassen sich die **Schuljahre mit Prozentbewertungen** auswählen. Die Auswahl gilt pro Integrationseintrag und nur für die gewählten Schuljahre. Zahlen wie `4` gelten dort als 4 %, nicht als Note 4. Textbewertungen wie `bestanden` und `-` bleiben als Rohwerte sichtbar, werden aber nicht gemittelt. Pro Fach gibt es einen separaten Sensor „Bewertung <Fach> Prozent“ (ungewichteter Durchschnitt), damit bestehende Schulnoten-Statistiken unverändert bleiben. Die historischen Schulnoten bleiben in den bisherigen Sensoren. Bei einem neuen Schuljahr muss die Bewertungsart bei Bedarf erneut ausgewählt werden.
+
 ### Beispiel: Notenübersicht im Dashboard
 
 Die Notendurchschnitt-Sensoren lassen sich mit

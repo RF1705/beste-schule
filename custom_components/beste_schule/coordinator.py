@@ -56,6 +56,7 @@ class BesteSchuleDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Fetch data from beste.schule."""
         try:
             data = await self.api.fetch_overview(self.student, self.students)
+            self.students = None
         except BesteSchuleAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except BesteSchuleApiError as err:
