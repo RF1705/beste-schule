@@ -9,6 +9,11 @@ import voluptuous as vol
 
 from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.selector import (
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
+)
 
 from .api import BesteSchuleApi, BesteSchuleApiError, BesteSchuleAuthError
 from .const import (
@@ -19,6 +24,7 @@ from .const import (
     CONF_ENABLE_NOTICE_CALENDAR,
     CONF_ENABLE_TIMETABLE_CALENDAR,
     CONF_SHOW_GRADE_TENDENCY,
+    CONF_PERCENT_SCHOOL_YEARS,
     CONF_TOKEN,
     DEFAULT_API_URL,
     DEFAULT_NAME,
@@ -235,10 +241,35 @@ class BesteSchuleOptionsFlow(config_entries.OptionsFlow):
     ) -> config_entries.ConfigFlowResult:
         """Manage beste.schule options."""
         if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
+            return self.async_create_entry(
+                title="", data={**self._config_entry.options, **user_input}
+            )
 
         options = {**DEFAULT_OPTIONS, **self._config_entry.options}
-        return self.async_show_form(
-            step_id="init",
-            data_schema=_options_schema(options),
-        )
+        # Use the already fetched school years, not extra API calls.
+        from .sensor import _data_list, _school_year_display_name
+
+        selected = options.get(CONF_PERCENT_SCHOOL_YEARS, [])
+        years = set(selected)
+        for coordinator in self.hass.data.get(DOMAIN, {}).get(
+            self._config_entry.entry_id, []
+        ):
+            for year in _data_list(coordinator.data.get("years")):
+                if name := _school_year_display_name(year):
+                    years.add(name)
+        schema = _options_schema(options)
+        if years:
+            schema = schema.extend(
+                {
+                    vol.Optional(
+                        CONF_PERCENT_SCHOOL_YEARS, default=selected
+                    ): SelectSelector(
+                        SelectSelectorConfig(
+                            options=sorted(years, reverse=True),
+                            multiple=True,
+                            mode=SelectSelectorMode.LIST,
+                        )
+                    )
+                }
+            )
+        return self.async_show_form(step_id="init", data_schema=schema)

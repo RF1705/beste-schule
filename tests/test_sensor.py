@@ -251,3 +251,58 @@ def test_grade_fingerprint_detects_new_equal_and_backdated_grade() -> None:
     )
     assert sensor._grade_fingerprint({"grades": {"error": "offline"}}) is None
     assert sensor._grade_fingerprint({"grades": []}) is not None
+
+
+def test_percent_mode_accepts_small_plain_values_and_ignores_text() -> None:
+    values = ["62", 4, "0", "100%", "bestanden", "-", "101", "6,5"]
+    data = {"grades": [{"subject": "Sport", "value": v} for v in values]}
+    attrs = sensor._percentage_attributes(data, "Sport")
+    assert attrs["percentages"] == [62, 4, 0, 100, 6.5]
+    assert attrs["percent_average_unweighted"] == 34.5
+    assert attrs["unsupported_grades"] == ["bestanden", "-", "101"]
+    assert sensor._parse_percent("4") is None
+
+
+def test_percent_year_selection_preserves_previous_grades(monkeypatch) -> None:
+    year = {"id": 2, "name": "Schuljahr 2026/27"}
+    monkeypatch.setattr(sensor, "_current_school_year", lambda data: year)
+    data = {
+        "grades": [{"subject": "Sport", "value": "4"}],
+        "grade_years": {
+            "1": {
+                "year": {"id": 1, "name": "2025/26"},
+                "finalgrades": [{"subject": "Sport", "value_calc": "2"}],
+            },
+            "2": {
+                "year": year,
+                "finalgrades": [{"subject": "Sport", "value_calc": "4"}],
+            },
+        },
+    }
+    assert sensor._configured_percent_year(data, {"percent_school_years": ["2026/27"]})
+    assert sensor._grade_year_history(data, "Sport", ["2026/27"]) == {"2025/26": 2.0}
+
+
+def test_percent_sensor_does_not_change_traditional_sensor_units(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    year = {"name": "2026/27"}
+    monkeypatch.setattr(sensor, "_current_school_year", lambda data: year)
+    data = {
+        "grades": [
+            {"subject": "Sport", "value": "4"},
+            {"subject": "Sport", "value": "62"},
+        ]
+    }
+    coordinator = SimpleNamespace(data=data, unique_id_prefix=lambda entry: entry)
+    entry = SimpleNamespace(
+        entry_id="test", options={"percent_school_years": ["2026/27"]}
+    )
+    grade = sensor.BesteSchuleGradeAverageSensor(entry, coordinator, "Sport")
+    percent = sensor.BesteSchulePercentageSensor(entry, coordinator, "Sport")
+    assert grade.native_value is None
+    assert grade.native_unit_of_measurement is None
+    assert grade.extra_state_attributes["percentages"] == [4.0, 62.0]
+    assert percent.native_value == 33.0
+    assert percent.native_unit_of_measurement == "%"
+    assert grade.unique_id != percent.unique_id

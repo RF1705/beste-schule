@@ -13,6 +13,7 @@ CONF_ENABLE_HOMEWORK_CALENDAR = "enable_homework_calendar"
 CONF_ENABLE_EXAM_CALENDAR = "enable_exam_calendar"
 CONF_ENABLE_NOTICE_CALENDAR = "enable_notice_calendar"
 CONF_ENABLE_HOMEWORK_TODO = "enable_homework_todo"
+CONF_PERCENT_SCHOOL_YEARS = "percent_school_years"
 CONF_SHOW_GRADE_TENDENCY = "show_grade_tendency"
 DEFAULT_NAME = "beste.schule"
 

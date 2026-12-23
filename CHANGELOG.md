@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.0-beta.2 - 2026-12-23
+
+- Configure percentage grading per school year, expose a separate percentage average sensor and retain historic school grades.
+- Respect HTTP 429 Retry-After with a shared cooldown, retain setup caches, avoid repeated current-year requests and reduce student checks while withholding ambiguous grades if verification is rate-limited.
+
 ## 1.1.0-beta.1 - 2026-12-23
 
 ### Added

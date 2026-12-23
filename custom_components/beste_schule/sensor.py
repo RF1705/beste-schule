@@ -31,7 +31,12 @@ from .calendar import (
     _parse_date,
     _period_time_map,
 )
-from .const import CONF_SHOW_GRADE_TENDENCY, DEFAULT_OPTIONS, DOMAIN
+from .const import (
+    CONF_PERCENT_SCHOOL_YEARS,
+    CONF_SHOW_GRADE_TENDENCY,
+    DEFAULT_OPTIONS,
+    DOMAIN,
+)
 from .coordinator import BesteSchuleDataUpdateCoordinator, coordinators_for_entry
 from .entity import besteschule_device_info, student_data_from_data
 from .presence import lesson_boundary_manager
@@ -99,6 +104,11 @@ async def async_setup_entry(
                     BesteSchuleGradeAverageSensor(entry, coordinator, subject)
                     for subject in sorted(known_subjects)
                 ],
+                *[
+                    BesteSchulePercentageSensor(entry, coordinator, subject)
+                    for subject in sorted(known_subjects)
+                    if entry.options.get(CONF_PERCENT_SCHOOL_YEARS)
+                ],
             ]
         )
 
@@ -116,6 +126,11 @@ async def async_setup_entry(
                 [
                     BesteSchuleGradeAverageSensor(entry, coordinator, subject)
                     for subject in sorted(new_subjects)
+                ]
+                + [
+                    BesteSchulePercentageSensor(entry, coordinator, subject)
+                    for subject in sorted(new_subjects)
+                    if entry.options.get(CONF_PERCENT_SCHOOL_YEARS)
                 ]
             )
 
@@ -199,20 +214,61 @@ def _unsupported_grades(data: dict[str, Any], subject: str) -> list[Any]:
     ]
 
 
-def _parse_percent(value: Any) -> float | None:
+def _parse_percent(value: Any, *, allow_plain: bool = False) -> float | None:
     """Recognize explicit percentage values without assuming a grading scale."""
     if isinstance(value, dict):
         for key in ("value", "grade", "name"):
             if value.get(key) is not None:
-                return _parse_percent(value[key])
+                return _parse_percent(value[key], allow_plain=allow_plain)
         return None
+    if allow_plain and isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value) if 0 <= value <= 100 else None
     if not isinstance(value, str):
         return None
-    match = re.fullmatch(r"(\d+(?:[,.]\d+)?)\s*%", value.strip())
+    pattern = r"(\d+(?:[,.]\d+)?)\s*%?" if allow_plain else r"(\d+(?:[,.]\d+)?)\s*%"
+    match = re.fullmatch(pattern, value.strip())
     if not match:
         return None
     number = float(match.group(1).replace(",", "."))
     return number if math.isfinite(number) and 0 <= number <= 100 else None
+
+
+def _percentage_attributes(data: dict[str, Any], subject: str) -> dict[str, Any]:
+    """Keep textual assessments separate from numeric percentages."""
+    values = [
+        item["value"]
+        for item in _data_list(data.get("grades"))
+        if isinstance(item, dict)
+        and _subject_name(item) == subject
+        and item.get("value") not in (None, "")
+    ]
+    percentages = []
+    other = []
+    for value in values:
+        parsed = _parse_percent(value, allow_plain=True)
+        (other if parsed is None else percentages).append(
+            value if parsed is None else parsed
+        )
+    return {
+        "grading_type": "percent",
+        "percentages": percentages,
+        "unsupported_grades": other,
+        "percent_average_unweighted": round(sum(percentages) / len(percentages), 2)
+        if percentages
+        else None,
+    }
+
+
+def _configured_percent_year(data: dict[str, Any], options: dict[str, Any]) -> bool:
+    year = _school_year_display_name(_current_school_year(data))
+    return year is not None and year in options.get(CONF_PERCENT_SCHOOL_YEARS, [])
+
+
+def _grade_scale_unknown(data: dict[str, Any], options: dict[str, Any]) -> bool:
+    return (
+        bool(options.get(CONF_PERCENT_SCHOOL_YEARS))
+        and _school_year_display_name(_current_school_year(data)) is None
+    )
 
 
 def _grade_fingerprint(data: dict[str, Any]) -> str | None:
@@ -579,12 +635,14 @@ def _subject_grade_value(data: dict[str, Any], subject: str) -> float | None:
     return None
 
 
-def _grade_year_history(data: dict[str, Any], subject: str) -> dict[str, float]:
+def _grade_year_history(
+    data: dict[str, Any], subject: str, percent_years: list[str] | None = None
+) -> dict[str, float]:
     """Return subject grade values keyed by school year display name."""
     history: dict[str, float] = {}
     for year_data in _grade_year_data(data):
         year_name = _school_year_display_name(year_data.get("year"))
-        if not year_name:
+        if not year_name or year_name in (percent_years or []):
             continue
         value = _subject_grade_value(year_data, subject)
         if value is not None:
@@ -592,7 +650,9 @@ def _grade_year_history(data: dict[str, Any], subject: str) -> dict[str, float]:
 
     current_year_name = _school_year_display_name(_current_school_year(data))
     current_value = _subject_grade_value(data, subject)
-    if current_year_name and _unsupported_grades(data, subject):
+    if current_year_name and (
+        current_year_name in (percent_years or []) or _unsupported_grades(data, subject)
+    ):
         history.pop(current_year_name, None)
     elif current_year_name and current_value is not None:
         history[current_year_name] = current_value
@@ -1252,11 +1312,38 @@ class BesteSchuleGradeAverageSensor(
     @property
     def native_value(self) -> float | None:
         """Return the rounded subject grade."""
+        if _configured_percent_year(
+            self.coordinator.data, self._entry.options
+        ) or _grade_scale_unknown(self.coordinator.data, self._entry.options):
+            return None
         return _subject_grade_value(self.coordinator.data, self._subject)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return details for the grade average."""
+        data, options = self.coordinator.data, self._entry.options
+        if _configured_percent_year(data, options) or _grade_scale_unknown(
+            data, options
+        ):
+            attrs = {
+                "subject": self._subject,
+                "source": "percentage_sensor",
+                "classwork_grades": [],
+                "other_grades": [],
+                "count": 0,
+                "classwork_count": 0,
+                "other_count": 0,
+            }
+            if _configured_percent_year(data, options):
+                attrs.update(_percentage_attributes(data, self._subject))
+            else:
+                attrs["grading_type"] = "unknown"
+            attrs.update(
+                _grade_year_history(
+                    data, self._subject, options.get(CONF_PERCENT_SCHOOL_YEARS, [])
+                )
+            )
+            return attrs
         unsupported = _unsupported_grades(self.coordinator.data, self._subject)
         api_average = (
             None if unsupported else _api_average(self.coordinator.data, self._subject)
@@ -1315,7 +1402,11 @@ class BesteSchuleGradeAverageSensor(
             )
             attributes["classwork_grades_text"] = classwork_texts
             attributes["other_grades_text"] = other_texts
-        history = _grade_year_history(self.coordinator.data, self._subject)
+        history = _grade_year_history(
+            self.coordinator.data,
+            self._subject,
+            self._entry.options.get(CONF_PERCENT_SCHOOL_YEARS, []),
+        )
         if history:
             attributes.update(history)
         return attributes
@@ -1324,3 +1415,60 @@ class BesteSchuleGradeAverageSensor(
     def _grouped_values(self) -> tuple[list[float], list[float]]:
         """Return all parseable grades grouped by type."""
         return _subject_grade_values(self.coordinator.data, self._subject)
+
+
+class BesteSchulePercentageSensor(
+    CoordinatorEntity[BesteSchuleDataUpdateCoordinator], SensorEntity
+):
+    """Expose percentages separately to preserve existing school-grade statistics."""
+
+    _attr_has_entity_name = True
+    _attr_native_unit_of_measurement = "%"
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_suggested_display_precision = 2
+
+    def __init__(
+        self,
+        entry: ConfigEntry,
+        coordinator: BesteSchuleDataUpdateCoordinator,
+        subject: str,
+    ) -> None:
+        super().__init__(coordinator)
+        self._entry = entry
+        self._subject = subject
+        self._attr_name = f"Bewertung {subject} Prozent"
+        self._attr_icon = _subject_icon(subject)
+        self._attr_unique_id = f"{coordinator.unique_id_prefix(entry.entry_id)}_percentage_average_{_slug(subject)}"
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        return besteschule_device_info(self._entry, self.coordinator.data)
+
+    @property
+    def native_value(self) -> float | None:
+        if not _configured_percent_year(self.coordinator.data, self._entry.options):
+            return None
+        return _percentage_attributes(self.coordinator.data, self._subject)[
+            "percent_average_unweighted"
+        ]
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        data = self.coordinator.data
+        options = self._entry.options
+        attrs = {"subject": self._subject, "source": "unweighted_percentage"}
+        for year_data in _grade_year_data(data):
+            name = _school_year_display_name(year_data.get("year"))
+            if name in options.get(CONF_PERCENT_SCHOOL_YEARS, []):
+                value = _percentage_attributes(year_data, self._subject)[
+                    "percent_average_unweighted"
+                ]
+                if value is not None:
+                    attrs[name] = value
+        if _configured_percent_year(data, options):
+            attrs.update(_percentage_attributes(data, self._subject))
+            name = _school_year_display_name(_current_school_year(data))
+            attrs.pop(name, None)
+            if self.native_value is not None:
+                attrs[name] = self.native_value
+        return attrs

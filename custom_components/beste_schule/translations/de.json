@@ -61,7 +61,8 @@
           "enable_exam_calendar": "Arbeiten-Kalender",
           "enable_notice_calendar": "Hinweise-Kalender",
           "enable_homework_todo": "Hausaufgaben-To-do-Liste",
-          "show_grade_tendency": "Notentendenz anzeigen (+/-)"
+          "show_grade_tendency": "Notentendenz anzeigen (+/-)",
+          "percent_school_years": "Schuljahre mit Prozentbewertungen"
         },
         "data_description": {
           "enable_timetable_calendar": "Erstellt einen Home-Assistant-Kalender für Unterrichtsstunden.",
@@ -70,7 +71,8 @@
           "enable_exam_calendar": "Erstellt einen Home-Assistant-Kalender für Arbeiten, LK und Tests.",
           "enable_notice_calendar": "Erstellt einen Home-Assistant-Kalender für schulweite Tageshinweise.",
           "enable_homework_todo": "Erstellt eine Home-Assistant-To-do-Liste für Hausaufgaben.",
-          "show_grade_tendency": "Ergänzt die Notenlisten um Noten mit Tendenz wie „2+“. Durchschnitte bleiben unverändert, wie in beste.schule zählt eine 2+ oder 2- als 2."
+          "show_grade_tendency": "Ergänzt die Notenlisten um Noten mit Tendenz wie „2+“. Durchschnitte bleiben unverändert, wie in beste.schule zählt eine 2+ oder 2- als 2.",
+          "percent_school_years": "Wähle die Schuljahre aus, in denen Zahlen als Prozentwerte statt Schulnoten gelten. Andere Jahre behalten die Notenskala 1–6."
         }
       }
     }
