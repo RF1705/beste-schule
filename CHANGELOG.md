@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.0-beta.1 - 2026-12-23
 
 ### Added
 
