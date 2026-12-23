@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import ast
+import hashlib
+import json
+import math
 from datetime import timedelta
 import operator
 import re
@@ -28,7 +31,7 @@ from .calendar import (
     _parse_date,
     _period_time_map,
 )
-from .const import DOMAIN
+from .const import CONF_SHOW_GRADE_TENDENCY, DEFAULT_OPTIONS, DOMAIN
 from .coordinator import BesteSchuleDataUpdateCoordinator, coordinators_for_entry
 from .entity import besteschule_device_info, student_data_from_data
 from .presence import lesson_boundary_manager
@@ -88,6 +91,7 @@ async def async_setup_entry(
                 BesteSchuleSickDaysSensor(entry, coordinator),
                 BesteSchuleClassSensor(entry, coordinator),
                 BesteSchuleSchoolYearSensor(entry, coordinator),
+                BesteSchuleGradeFingerprintSensor(entry, coordinator),
                 BesteSchuleTimetableCardSensor(entry, coordinator),
                 BesteSchuleLessonSensor(entry, coordinator, "current_lesson"),
                 BesteSchuleLessonSensor(entry, coordinator, "next_lesson"),
@@ -146,23 +150,123 @@ def _subject_name(grade: dict[str, Any]) -> str | None:
 
 
 def _parse_grade(value: Any) -> float | None:
-    """Parse a German numeric school grade, ignoring plus/minus modifiers."""
-    if isinstance(value, (int, float)):
-        return float(value)
+    """Parse only complete school grades on the 1–6 scale."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value) if 1 <= value <= 6 else None
     if isinstance(value, dict):
         for key in ("value", "grade", "name"):
-            parsed = _parse_grade(value.get(key))
-            if parsed is not None:
-                return parsed
+            if key in value and value[key] is not None:
+                return _parse_grade(value[key])
         return None
     if not isinstance(value, str):
         return None
-
-    match = re.search(r"([1-6])(?:([+-]))?", value.strip())
+    match = re.fullmatch(r"([1-6](?:[,.]\d+)?)\s*[+-]?", value.strip())
     if not match:
         return None
+    number = float(match.group(1).replace(",", "."))
+    return number if 1 <= number <= 6 else None
 
-    return float(match.group(1))
+
+def _grade_text(item: Any) -> str | None:
+    """Return a valid grade with its display-only tendency."""
+    if not isinstance(item, dict):
+        return None
+    value = item.get("value")
+    number = _parse_grade(value)
+    if number is None or not number.is_integer():
+        return None
+    tendency = item.get("grade_tendency") or item.get("tendency")
+    while isinstance(value, dict):
+        tendency = tendency or value.get("grade_tendency") or value.get("tendency")
+        value = next(
+            (value[k] for k in ("value", "grade", "name") if value.get(k) is not None),
+            None,
+        )
+    if isinstance(value, str) and value.strip().endswith(("+", "-")):
+        tendency = value.strip()[-1]
+    return f"{int(number)}{tendency if tendency in ('+', '-') else ''}"
+
+
+def _unsupported_grades(data: dict[str, Any], subject: str) -> list[Any]:
+    """Return nonempty values not safely readable as traditional grades."""
+    return [
+        item["value"]
+        for item in _data_list(data.get("grades"))
+        if isinstance(item, dict)
+        and _subject_name(item) == subject
+        and item.get("value") not in (None, "")
+        and _parse_grade(item["value"]) is None
+    ]
+
+
+def _parse_percent(value: Any) -> float | None:
+    """Recognize explicit percentage values without assuming a grading scale."""
+    if isinstance(value, dict):
+        for key in ("value", "grade", "name"):
+            if value.get(key) is not None:
+                return _parse_percent(value[key])
+        return None
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r"(\d+(?:[,.]\d+)?)\s*%", value.strip())
+    if not match:
+        return None
+    number = float(match.group(1).replace(",", "."))
+    return number if math.isfinite(number) and 0 <= number <= 100 else None
+
+
+def _grade_fingerprint(data: dict[str, Any]) -> str | None:
+    """Hash individual grades independent of list order and read receipts."""
+    response = data.get("grades")
+    if isinstance(response, dict):
+        response = response.get("data") if not response.get("error") else None
+    if not isinstance(response, list) or any(
+        not isinstance(item, dict) for item in response
+    ):
+        return None
+    records = []
+    for item in response:
+        collection = item.get("collection")
+        if not isinstance(collection, dict):
+            collection = {}
+        record = {
+            key: item.get(key)
+            for key in (
+                "id",
+                "value",
+                "grade_tendency",
+                "tendency",
+                "date",
+                "collection_id",
+            )
+        }
+        record["subject"] = _subject_name(item)
+        record["collection"] = {
+            key: collection.get(key) for key in ("id", "type", "date", "weighting")
+        }
+        records.append(json.dumps(record, sort_keys=True, ensure_ascii=False))
+    return hashlib.sha256(
+        json.dumps(sorted(records), ensure_ascii=False).encode()
+    ).hexdigest()
+
+
+def _subject_grade_texts(
+    data: dict[str, Any],
+    subject: str,
+) -> tuple[list[str], list[str]]:
+    """Return classwork and other grades as text, keeping +/- tendencies."""
+    classwork: list[str] = []
+    other: list[str] = []
+    for item in _data_list(data.get("grades")):
+        if not isinstance(item, dict) or _subject_name(item) != subject:
+            continue
+        if _parse_grade(item.get("value")) is None:
+            continue
+        text = _grade_text(item)
+        if text is None:
+            continue
+        (classwork if _is_classwork(item) else other).append(text)
+    return classwork, other
 
 
 def _parse_decimal(value: Any) -> float | None:
@@ -199,8 +303,8 @@ def _api_average(data: dict[str, Any], subject: str) -> float | None:
             "calculation_verbal",
             "final_value",
         ):
-            value = _parse_decimal(item.get(key))
-            if value is not None and 1 <= value <= 6:
+            value = _parse_grade(item.get(key))
+            if value is not None:
                 return value
     return None
 
@@ -210,6 +314,8 @@ def _formula_average(
     subject: str,
 ) -> tuple[float | None, str | None, dict[str, float]]:
     """Calculate a subject average from an API rule or weighted fallback."""
+    if _unsupported_grades(data, subject):
+        return None, None, {}
     variables = _grade_formula_variables(data, subject)
     rule = _subject_calculation_rule(data, subject) or _fallback_calculation_rule(
         variables
@@ -403,7 +509,7 @@ def _grade_subjects(data: dict[str, Any]) -> list[str]:
     """Return subjects with at least one parseable grade."""
     subjects: set[str] = set()
     for item in _data_list(data.get("grades")):
-        if not isinstance(item, dict) or _parse_grade(item.get("value")) is None:
+        if not isinstance(item, dict) or item.get("value") in (None, ""):
             continue
         subject = _subject_name(item)
         if subject:
@@ -423,7 +529,7 @@ def _grade_subjects_from_single_data(data: dict[str, Any]) -> set[str]:
     """Return grade subjects from one data block without recursing into history."""
     subjects: set[str] = set()
     for item in _data_list(data.get("grades")):
-        if not isinstance(item, dict) or _parse_grade(item.get("value")) is None:
+        if not isinstance(item, dict) or item.get("value") in (None, ""):
             continue
         subject = _subject_name(item)
         if subject:
@@ -459,6 +565,10 @@ def _grade_year_data(data: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _subject_grade_value(data: dict[str, Any], subject: str) -> float | None:
     """Return the rounded grade value for one subject in one data block."""
+    if _unsupported_grades(data, subject) or (
+        isinstance(data.get("grades"), dict) and data["grades"].get("error")
+    ):
+        return None
     api_average = _api_average(data, subject)
     if api_average is not None:
         return round(api_average, 2)
@@ -482,7 +592,9 @@ def _grade_year_history(data: dict[str, Any], subject: str) -> dict[str, float]:
 
     current_year_name = _school_year_display_name(_current_school_year(data))
     current_value = _subject_grade_value(data, subject)
-    if current_year_name and current_value is not None:
+    if current_year_name and _unsupported_grades(data, subject):
+        history.pop(current_year_name, None)
+    elif current_year_name and current_value is not None:
         history[current_year_name] = current_value
     return history
 
@@ -1083,6 +1195,33 @@ class BesteSchuleLessonSensor(
         return next((event for event in events if event.start > now), None)
 
 
+class BesteSchuleGradeFingerprintSensor(
+    CoordinatorEntity[BesteSchuleDataUpdateCoordinator], SensorEntity
+):
+    """Expose a stable change detector for all individual grades of one child."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Noten Fingerabdruck"
+    _attr_icon = "mdi:playlist-check"
+
+    def __init__(
+        self, entry: ConfigEntry, coordinator: BesteSchuleDataUpdateCoordinator
+    ) -> None:
+        super().__init__(coordinator)
+        self._entry = entry
+        self._attr_unique_id = (
+            f"{coordinator.unique_id_prefix(entry.entry_id)}_grade_fingerprint"
+        )
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        return besteschule_device_info(self._entry, self.coordinator.data)
+
+    @property
+    def native_value(self) -> str | None:
+        return _grade_fingerprint(self.coordinator.data)
+
+
 class BesteSchuleGradeAverageSensor(
     CoordinatorEntity[BesteSchuleDataUpdateCoordinator], SensorEntity
 ):
@@ -1118,7 +1257,10 @@ class BesteSchuleGradeAverageSensor(
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return details for the grade average."""
-        api_average = _api_average(self.coordinator.data, self._subject)
+        unsupported = _unsupported_grades(self.coordinator.data, self._subject)
+        api_average = (
+            None if unsupported else _api_average(self.coordinator.data, self._subject)
+        )
         api_rule = _subject_calculation_rule(self.coordinator.data, self._subject)
         formula_average, calculation_rule, formula_variables = _formula_average(
             self.coordinator.data,
@@ -1151,6 +1293,28 @@ class BesteSchuleGradeAverageSensor(
             "classwork_grades": classwork_values,
             "other_grades": other_values,
         }
+        if unsupported:
+            percentages = [_parse_percent(value) for value in unsupported]
+            attributes["grading_type"] = (
+                "percent"
+                if all(value is not None for value in percentages)
+                and not classwork_values
+                and not other_values
+                else "unsupported"
+            )
+            attributes["unsupported_grades"] = unsupported
+            if attributes["grading_type"] == "percent":
+                attributes["percentages"] = percentages
+                attributes["percent_average_unweighted"] = round(
+                    sum(percentages) / len(percentages), 2
+                )
+        if {**DEFAULT_OPTIONS, **self._entry.options}.get(CONF_SHOW_GRADE_TENDENCY):
+            # Tendencies are display-only: beste.schule counts a 2+ or 2- as a 2 in averages.
+            classwork_texts, other_texts = _subject_grade_texts(
+                self.coordinator.data, self._subject
+            )
+            attributes["classwork_grades_text"] = classwork_texts
+            attributes["other_grades_text"] = other_texts
         history = _grade_year_history(self.coordinator.data, self._subject)
         if history:
             attributes.update(history)

@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Optional setting „Notentendenz anzeigen (+/-)“ (`show_grade_tendency`, off by default). When enabled, grade sensors expose `classwork_grades_text` and `other_grades_text` with grades as shown in beste.schule, e.g. `2+` or `3-`.
+
+- Per-student grade fingerprint sensor for automations that react to individual grade changes, independently of averages.
+
+### Fixed
+
+- Reject percentages and other non-grade values rather than extracting a random digit. Expose unsupported raw values and explicitly marked percentages without inventing a conversion to school grades.
+
+- Preserve initially configured student IDs and refuse refreshes against a different account context; allow removal of obsolete devices.
+
+### Compatibility
+
+- Traditional grade averages and the existing `classwork_grades` / `other_grades` attributes are unchanged. As in beste.schule, a 2+ or 2- still counts as 2.
+
 ## 1.0.5-beta.1 - 2026-09-27
 
 ### Added

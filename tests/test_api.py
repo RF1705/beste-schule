@@ -122,3 +122,21 @@ async def test_fetch_overview_requests_timetable_lesson_times() -> None:
         and kwargs.get("cache_key") == "time_tables_current"
         for args, kwargs in api._request_first_available_cached.call_args_list
     )
+
+
+@pytest.mark.asyncio
+async def test_selected_student_cannot_silently_change() -> None:
+    api = object.__new__(BesteSchuleApi)
+    api.fetch_students = AsyncMock(return_value={"data": [{"id": 2}]})
+    api._request_first_available_cached = AsyncMock()
+    with pytest.raises(BesteSchuleApiError, match="configured student"):
+        await api.fetch_overview(student={"id": 1}, students={"data": [{"id": 1}]})
+    api._request_first_available_cached.assert_not_called()
+
+
+def test_grade_response_for_only_another_student_is_not_an_empty_grade_list() -> None:
+    from custom_components.beste_schule.api import _filter_overview_for_student
+
+    data = {"grades": {"data": [{"student_id": 2, "value": "2"}]}}
+    _filter_overview_for_student(data, {"id": 1})
+    assert _is_error_response(data["grades"])

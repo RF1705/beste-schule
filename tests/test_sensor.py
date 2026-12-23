@@ -170,3 +170,84 @@ def test_timetable_card_rows_include_modern_time_key(monkeypatch) -> None:
 
     assert rows[0]["Stunde"] == "08:00-08:45"
     assert rows[0]["time"] == "08:00-08:45"
+
+
+@pytest.mark.parametrize(
+    ("item", "expected"),
+    [
+        ({"value": "2+"}, "2+"),
+        ({"value": "3-"}, "3-"),
+        ({"value": " 1 - "}, "1-"),
+        ({"value": "4"}, "4"),
+        ({"value": 2}, "2"),
+        ({"value": 2, "tendency": "+"}, "2+"),
+        ({"value": {"value": "5", "tendency": "-"}}, "5-"),
+        ({"value": 2.5}, None),
+        ({"value": "sehr gut"}, None),
+        ({}, None),
+    ],
+)
+def test_grade_text_keeps_tendency(item, expected) -> None:
+    """Grade texts keep the +/- tendency shown in beste.schule."""
+    assert sensor._grade_text(item) == expected
+
+
+def test_grade_tendency_does_not_change_values() -> None:
+    """Tendencies are display-only; numeric values stay whole grades."""
+    data = {
+        "grades": [
+            {"value": "2+", "subject": {"name": "Mathe"}, "collection": {"type": "KA"}},
+            {"value": "3-", "subject": {"name": "Mathe"}, "collection": {"type": "LK"}},
+        ]
+    }
+    assert sensor._subject_grade_values(data, "Mathe") == ([2.0], [3.0])
+    assert sensor._subject_grade_texts(data, "Mathe") == (["2+"], ["3-"])
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["60 %", "95", 60, 95, "1 von 10", True, "7", {"value": "92%", "name": "2"}],
+)
+def test_grade_parser_rejects_non_grades(value) -> None:
+    assert sensor._parse_grade(value) is None
+    assert sensor._grade_text({"value": value}) is None
+
+
+@pytest.mark.parametrize(
+    "value,expected", [("2+", 2.0), (" 3 - ", 3.0), (2.5, 2.5), ("2,5", 2.5), (6, 6.0)]
+)
+def test_valid_grade_parser(value, expected) -> None:
+    assert sensor._parse_grade(value) == expected
+
+
+def test_percentage_subject_does_not_publish_false_average() -> None:
+    data = {
+        "grades": [
+            {"value": "60%", "subject": "Sport"},
+            {"value": "95%", "subject": "Sport"},
+        ],
+        "finalgrades": [{"subject": "Sport", "value_calc": 5}],
+    }
+    assert sensor._grade_subjects(data) == ["Sport"]
+    assert sensor._subject_grade_value(data, "Sport") is None
+    assert sensor._subject_grade_values(data, "Sport") == ([], [])
+    assert sensor._formula_average(data, "Sport") == (None, None, {})
+    assert sensor._unsupported_grades(data, "Sport") == ["60%", "95%"]
+    assert sensor._parse_percent("60%") == 60
+    assert sensor._parse_percent("95 %") == 95
+
+
+def test_grade_fingerprint_detects_new_equal_and_backdated_grade() -> None:
+    first = {"id": 1, "value": "2", "subject": "Sport", "date": "2026-11-03"}
+    second = {**first, "id": 2, "date": "2026-09-01"}
+    original = sensor._grade_fingerprint({"grades": [first]})
+    changed = sensor._grade_fingerprint({"grades": [first, second]})
+    assert original != changed
+    assert changed == sensor._grade_fingerprint(
+        {"grades": {"data": [second, {**first, "acknowledged": True}]}}
+    )
+    assert original != sensor._grade_fingerprint(
+        {"grades": [{**first, "grade_tendency": "+"}]}
+    )
+    assert sensor._grade_fingerprint({"grades": {"error": "offline"}}) is None
+    assert sensor._grade_fingerprint({"grades": []}) is not None

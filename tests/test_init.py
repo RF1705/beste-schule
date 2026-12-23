@@ -40,3 +40,16 @@ async def test_single_student_storage_is_migrated_without_overwrite(
     assert values["beste_schule_entry_42_timetable_history"] == {"lesson": "old"}
     assert values["beste_schule_entry_42_homework_todo_completed"] == ["done"]
     assert values["beste_schule_entry_42_homework_todo_history"] == {"task": "new"}
+
+
+@pytest.mark.asyncio
+async def test_only_obsolete_student_device_can_be_removed() -> None:
+    from types import SimpleNamespace
+
+    entry = SimpleNamespace(entry_id="entry", data={"student_ids": ["42"]})
+    active = SimpleNamespace(identifiers={("beste_schule", "entry:42")})
+    obsolete = SimpleNamespace(identifiers={("beste_schule", "entry:43")})
+    other = SimpleNamespace(identifiers={("beste_schule", "other:43")})
+    assert not await beste_schule.async_remove_config_entry_device(None, entry, active)
+    assert await beste_schule.async_remove_config_entry_device(None, entry, obsolete)
+    assert not await beste_schule.async_remove_config_entry_device(None, entry, other)
