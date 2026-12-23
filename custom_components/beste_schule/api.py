@@ -10,7 +10,6 @@ from email.utils import parsedate_to_datetime
 import re
 import time
 from typing import Any
-from zlib import crc32
 
 from aiohttp import ClientError, ClientResponseError
 
@@ -19,10 +18,9 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.util import dt as dt_util
 
 SHARED_DATA_CACHE_SECONDS = 5 * 60
-SCHOOL_METADATA_CACHE_SECONDS = 60 * 60
-FINALGRADE_DETAIL_CACHE_SECONDS = 24 * 60 * 60
-FINALGRADE_DETAIL_CACHE_JITTER_SECONDS = 6 * 60 * 60
-GRADE_HISTORY_CACHE_SECONDS = 6 * 60 * 60
+SCHOOL_METADATA_CACHE_SECONDS = 24 * 60 * 60
+GRADE_HISTORY_CACHE_SECONDS = 7 * 24 * 60 * 60
+GRADE_HISTORY_RETRY_SECONDS = 60 * 60
 LOGGER = logging.getLogger(__name__)
 
 
@@ -68,21 +66,16 @@ class BesteSchuleApi:
         self._api_url = api_url.rstrip("/")
         self._token = token
         self._response_cache: dict[str, tuple[float, Any]] = {}
-        self._finalgrade_detail_cache: dict[tuple[str, str], tuple[float, Any]] = {}
         self._request_semaphore = asyncio.Semaphore(4)
         # Shared cooldown also protects installations with multiple tokens.
         self._rate_limit = hass.data.setdefault("beste_schule_rate_limit", {})
         self._historical_year_cache: dict[tuple[str, str], tuple[float, Any]] = {}
+        self._historical_retry_after: dict[str, float] = {}
 
     def _check_rate_limit(self) -> None:
         remaining = self._rate_limit.get(self._api_url, 0) - time.monotonic()
         if remaining > 0:
             raise BesteSchuleRateLimitError(remaining)
-
-    @property
-    def rate_limit_retry_delay(self) -> float:
-        """Wait for the shared cooldown, with a small minimum retry delay."""
-        return max(5.0, self._rate_limit.get(self._api_url, 0) - time.monotonic() + 1)
 
     async def request(
         self,
@@ -187,8 +180,8 @@ class BesteSchuleApi:
         data: dict[str, Any] = {}
         substitution_range_start = dt_util.now().date() - timedelta(days=7)
         substitution_range_end = dt_util.now().date() + timedelta(days=60)
-        homework_range_start = dt_util.now().date()
-        homework_range_end = dt_util.now().date() + timedelta(days=21)
+        homework_range_start = dt_util.now().date() - timedelta(days=30)
+        homework_range_end = dt_util.now().date() + timedelta(days=90)
 
         async def resolve_students() -> Any:
             # Reuse the freshly verified setup snapshot only on first refresh.
@@ -217,7 +210,7 @@ class BesteSchuleApi:
                 max_age=SCHOOL_METADATA_CACHE_SECONDS,
             ),
             self._request_first_available_cached(
-                ("years", None),
+                (("years", {"include": "intervals", "per_page": 250}), ("years", None)),
                 cache_key="years",
                 max_age=SCHOOL_METADATA_CACHE_SECONDS,
             ),
@@ -261,43 +254,6 @@ class BesteSchuleApi:
         year_filter = {"filter[year]": year_id} if year_id is not None else {}
 
         routes = {
-            "groups": (
-                "groups",
-                {
-                    **student_filter,
-                    "include": "students",
-                    "per_page": 100,
-                },
-            ),
-            "journal_weeks": (
-                (
-                    "journal/weeks",
-                    {
-                        **student_filter,
-                        "include": (
-                            "days,days.notes,days.notes.type,lessons,lessons.notes,"
-                            "lessons.notes.type,subject,room,teacher,group,time,notes,notes.type"
-                        ),
-                    },
-                ),
-                (
-                    "journal/weeks",
-                    {
-                        **student_filter,
-                        "include": "days,lessons,subject,room,teacher,group,time",
-                    },
-                ),
-            ),
-            "journal_lesson_student": (
-                (
-                    "journal/lesson-student",
-                    {
-                        **student_filter,
-                        "include": "lesson,lesson.day,lesson.subject,notes,notes.type",
-                    },
-                ),
-                ("journal/lesson-student", student_filter or None),
-            ),
             "journal_day_student": (
                 "journal/day-student",
                 student_filter or None,
@@ -329,25 +285,55 @@ class BesteSchuleApi:
                         f"{homework_range_start.isoformat()},"
                         f"{homework_range_end.isoformat()}"
                     ),
-                    "per_page": 100,
+                    "per_page": 250,
                 },
             )
 
-        data.update(await self._request_routes(routes))
+        data["groups"], route_data = await asyncio.gather(
+            self._request_first_available_cached(
+                ("groups", {**student_filter, "include": "students", "per_page": 100}),
+                cache_key=f"groups:{student_id}",
+                max_age=SCHOOL_METADATA_CACHE_SECONDS,
+            ),
+            self._request_routes(routes),
+        )
+        data.update(route_data)
+        # The compact lessons list supplies homework/exams; legacy endpoints are
+        # compatibility fallbacks only. Never fan out after throttling.
+        lessons = data.get("journal_lessons")
+        if lessons is None or (
+            _is_error_response(lessons) and not lessons.get("rate_limited")
+        ):
+            data["journal_lesson_student"] = await self._request_first_available(
+                (
+                    (
+                        "journal/lesson-student",
+                        {
+                            **student_filter,
+                            "include": "lesson,lesson.day,lesson.subject,notes,notes.type",
+                        },
+                    ),
+                    ("journal/lesson-student", student_filter or None),
+                )
+            )
+            if _is_error_response(data["journal_lesson_student"]) and not data[
+                "journal_lesson_student"
+            ].get("rate_limited"):
+                data["journal_weeks"] = await self._request_first_available(
+                    (
+                        "journal/weeks",
+                        {
+                            **student_filter,
+                            "include": "days,lessons,subject,room,teacher,group,time",
+                        },
+                    )
+                )
         if not any(
             not _is_error_response(data.get(key))
             for key in ("time_tables_current", *routes)
         ):
             self._check_rate_limit()
             raise BesteSchuleApiError("All beste.schule API requests failed")
-        previous_details = {
-            key: cached
-            for key, cached in self._finalgrade_detail_cache.items()
-            if key[0] == str(student_id)
-        }
-        data["finalgrade_details"] = await self._fetch_finalgrade_details(
-            data.get("finalgrades"), student_id=student_id
-        )
         data["grade_years"] = await self._fetch_grade_years(
             data.get("years"),
             student_filter,
@@ -363,8 +349,6 @@ class BesteSchuleApi:
                     current = await self.fetch_students()
                 except BesteSchuleRateLimitError:
                     _hide_unidentified_grades(data)
-                    # Ambiguous ownership must not leave reusable detail payloads.
-                    self._restore_detail_cache(str(student["id"]), previous_details)
                     for key, (_, cached) in list(self._historical_year_cache.items()):
                         if key[0] == str(student["id"]) and _has_unidentified_grades(
                             cached
@@ -374,7 +358,7 @@ class BesteSchuleApi:
                     if str(student["id"]) not in _student_ids(current):
                         self._response_cache.clear()
                         self._historical_year_cache.clear()
-                        self._finalgrade_detail_cache.clear()
+                        self._historical_retry_after.clear()
                         raise BesteSchuleApiError(
                             "The account changed students while refreshing"
                         )
@@ -387,188 +371,161 @@ class BesteSchuleApi:
         *,
         current: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Fetch grade history, reusing current and completed historical years."""
+        """Batch expired historical years and partition using interval metadata."""
         student_key = str(student_filter.get("filter[student]", "student"))
         year_items = _response_data(years)
         if not isinstance(year_items, list):
             return {}
-
-        current_id = _current_year_id(years)
-
-        async def fetch_year(year: Any) -> tuple[str, dict[str, Any]] | None:
+        current_id = str(_current_year_id(years))
+        results = {}
+        expired = {}
+        now = time.monotonic()
+        for year in year_items:
             if not isinstance(year, dict) or year.get("id") is None:
-                return None
-            year_id = year["id"]
-            if current is not None and str(year_id) == str(current_id):
-                return str(year_id), {
+                continue
+            year_id = str(year["id"])
+            if current is not None and year_id == current_id:
+                results[year_id] = {
                     "year": year,
                     "grades": copy.deepcopy(current.get("grades")),
                     "finalgrades": copy.deepcopy(current.get("finalgrades")),
-                    "finalgrade_details": copy.deepcopy(
-                        current.get("finalgrade_details")
-                    ),
                 }
-            key = (student_key, str(year_id))
-            cached = self._historical_year_cache.get(key)
-            if cached and time.monotonic() - cached[0] < GRADE_HISTORY_CACHE_SECONDS:
-                return str(year_id), copy.deepcopy(cached[1])
-            params = {**student_filter, "filter[year]": year_id, "per_page": 250}
-            grades, finalgrades = await asyncio.gather(
-                self._request_first_available(
-                    (
-                        "grades",
-                        {**params, "include": "collection"},
-                    )
+                continue
+            cached = self._historical_year_cache.get((student_key, year_id))
+            if cached:
+                results[year_id] = copy.deepcopy(cached[1])
+                if now - cached[0] < GRADE_HISTORY_CACHE_SECONDS:
+                    continue
+            expired[year_id] = year
+        if not expired or now < self._historical_retry_after.get(student_key, 0):
+            return results
+
+        async def fetch(ids: list[str]):
+            params = {**student_filter, "filter[year]": ",".join(ids), "per_page": 250}
+            return await asyncio.gather(
+                self._request_paginated(
+                    ("grades", {**params, "include": "collection"})
                 ),
-                self._request_first_available(("finalgrades", params)),
+                self._request_paginated(("finalgrades", params)),
             )
-            details = await self._fetch_finalgrade_details(
-                finalgrades, student_id=student_filter.get("filter[student]")
-            )
-            result = {
-                "year": year,
+
+        def save(year_id, grades, finalgrades):
+            if not isinstance(_response_data(grades), list) or not isinstance(
+                _response_data(finalgrades), list
+            ):
+                return False
+            block = {
+                "year": expired[year_id],
                 "grades": grades,
                 "finalgrades": finalgrades,
-                "finalgrade_details": details,
             }
-            if not any(
-                _is_error_response(value)
-                for value in (grades, finalgrades, *details.values())
-            ):
-                self._historical_year_cache[key] = (
-                    time.monotonic(),
-                    copy.deepcopy(result),
-                )
-            return str(year_id), result
+            self._historical_year_cache[(student_key, year_id)] = (
+                time.monotonic(),
+                copy.deepcopy(block),
+            )
+            results[year_id] = block
+            return True
 
-        # Historical years are optional; fetch sequentially rather than flooding
-        # the API with all years and their final-grade details in one burst.
-        results = {}
-        for year in year_items:
-            result = await fetch_year(year)
-            if result is not None:
-                results[result[0]] = result[1]
+        ids = list(expired)
+        if len(ids) == 1:
+            ok = save(ids[0], *(await fetch(ids)))
+        else:
+            mapping = {}
+            for year_id, year in expired.items():
+                intervals = _response_data(year.get("intervals"))
+                if not isinstance(intervals, list):
+                    continue
+                for interval in intervals:
+                    interval_id = (
+                        interval.get("id") if isinstance(interval, dict) else interval
+                    )
+                    if interval_id is not None:
+                        mapping[str(interval_id)] = year_id
+            ok = False
+            if set(mapping.values()) == set(ids):
+                grades, finalgrades = await fetch(ids)
+                if isinstance(_response_data(grades), list) and isinstance(
+                    _response_data(finalgrades), list
+                ):
+                    buckets = {
+                        year_id: {"grades": [], "finalgrades": []} for year_id in ids
+                    }
+                    unmapped = False
+                    for key, response in (
+                        ("grades", grades),
+                        ("finalgrades", finalgrades),
+                    ):
+                        for item in _response_data(response):
+                            if not isinstance(item, dict):
+                                unmapped = True
+                                continue
+                            collection = item.get("collection")
+                            interval_id = item.get("interval_id")
+                            if interval_id is None and isinstance(collection, dict):
+                                interval_id = collection.get("interval_id")
+                            year_id = mapping.get(str(interval_id))
+                            if year_id is None:
+                                unmapped = True
+                            else:
+                                buckets[year_id][key].append(item)
+                    if not unmapped:
+                        ok = all(
+                            save(y, {"data": b["grades"]}, {"data": b["finalgrades"]})
+                            for y, b in buckets.items()
+                        )
+                    else:
+                        # Older API responses without interval IDs cannot safely be split.
+                        mapping = {}
+                # A failed batch gets a backoff, not an immediate request storm.
+            if set(mapping.values()) != set(ids):
+                ok = True
+                for year_id in ids:
+                    pair = await fetch([year_id])
+                    if not save(year_id, *pair):
+                        ok = False
+                        if any(
+                            isinstance(v, dict) and v.get("rate_limited") for v in pair
+                        ):
+                            break
+        if not ok:
+            self._historical_retry_after[student_key] = (
+                time.monotonic() + GRADE_HISTORY_RETRY_SECONDS
+            )
         return results
 
-    async def _fetch_finalgrade_details(
-        self, finalgrades: Any, *, student_id: int | str | None = None
-    ) -> dict[str, Any]:
-        """Keep verified details across transient errors and stagger expiry."""
-        items = _response_data(finalgrades)
-        if not isinstance(items, list):
-            return {}
-
-        scope = str(student_id) if student_id is not None else "student"
-        ids = {
-            str(item["id"])
-            for item in items
-            if isinstance(item, dict)
-            and item.get("id") is not None
-            and (student_id is None or _item_student_id(item) in (None, scope))
-        }
-        semaphore = asyncio.Semaphore(4)
-
-        async def fetch(finalgrade_id: str) -> tuple[str, Any]:
-            key = (scope, finalgrade_id)
-            # Stable per-record jitter spreads refreshes over six hours.
-            ttl = FINALGRADE_DETAIL_CACHE_SECONDS + (
-                crc32(f"{scope}:{finalgrade_id}".encode())
-                % FINALGRADE_DETAIL_CACHE_JITTER_SECONDS
-            )
-            async with semaphore:
-                cached = self._finalgrade_detail_cache.get(key)
-                if cached and time.monotonic() - cached[0] < ttl:
-                    return finalgrade_id, copy.deepcopy(cached[1])
-                try:
-                    response = await self.request(f"finalgrades/{finalgrade_id}")
-                    item = _response_data(response)
-                    if (
-                        _is_error_response(response)
-                        or not isinstance(response, dict)
-                        or not isinstance(response.get("data"), dict)
-                    ):
-                        raise BesteSchuleApiError("Invalid finalgrade detail response")
-                    if (
-                        item.get("id") is not None and str(item["id"]) != finalgrade_id
-                    ) or (
-                        student_id is not None
-                        and _item_student_id(item) not in (None, scope)
-                    ):
-                        # Never reuse a previous result to conceal an identity mismatch.
-                        self._finalgrade_detail_cache.pop(key, None)
-                        return finalgrade_id, {
-                            "error": "API returned a different finalgrade or student"
-                        }
-                except BesteSchuleAuthError:
-                    raise
-                except BesteSchuleApiError as err:
-                    limited = isinstance(err, BesteSchuleRateLimitError)
-                    LOGGER.debug(
-                        "Finalgrade detail refresh failed (rate_limited=%s, cached=%s)",
-                        limited,
-                        cached is not None,
-                    )
-                    if cached:
-                        # Keep the original timestamp so a future poll retries.
-                        return finalgrade_id, copy.deepcopy(cached[1])
-                    response = {"error": str(err), "rate_limited": limited}
-                else:
-                    self._finalgrade_detail_cache[key] = (
-                        time.monotonic(),
-                        copy.deepcopy(response),
-                    )
-                return finalgrade_id, response
-
-        return dict(await asyncio.gather(*(fetch(value) for value in sorted(ids))))
-
-    def _restore_detail_cache(
-        self, scope: str, previous: dict[tuple[str, str], tuple[float, Any]]
-    ) -> None:
-        """Discard newly fetched detail payloads if ownership is unverified."""
-        for key in list(self._finalgrade_detail_cache):
-            if key[0] == scope:
-                del self._finalgrade_detail_cache[key]
-        self._finalgrade_detail_cache.update(previous)
-
-    async def retry_finalgrade_details(
-        self, data: dict[str, Any], student: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Retry only throttled details from a verified student's snapshot."""
-        student_id = str(student["id"])
-        if student_id not in _student_ids(await self.fetch_students()):
-            raise BesteSchuleApiError("The configured student is no longer exposed")
-        previous = {
-            key: cached
-            for key, cached in self._finalgrade_detail_cache.items()
-            if key[0] == student_id
-        }
-        updated = copy.deepcopy(data)
+    async def _request_paginated(self, route_info: Any) -> Any:
+        """Fetch all declared pages, never publish a silently truncated list."""
+        response = await self._request_first_available(route_info)
+        if not isinstance(response, dict) or not isinstance(response.get("data"), list):
+            return response
+        meta = response.get("meta")
+        if not isinstance(meta, dict):
+            return response
         try:
-            for block in _grade_blocks(updated):
-                pending = _pending_finalgrade_items(block)
-                if not pending:
-                    continue
-                details = await self._fetch_finalgrade_details(
-                    pending, student_id=student_id
-                )
-                block["finalgrade_details"].update(details)
-            # If any detail responses were successful, verify the account again
-            # before publishing newly fetched data with ambiguous ownership.
-            if any(
-                key[0] == student_id and cached != previous.get(key)
-                for key, cached in self._finalgrade_detail_cache.items()
-            ) and student_id not in _student_ids(await self.fetch_students()):
-                self._finalgrade_detail_cache.clear()
-                raise BesteSchuleApiError(
-                    "The account changed students while refreshing"
-                )
-        except BesteSchuleRateLimitError:
-            self._restore_detail_cache(student_id, previous)
-            raise
-        except BesteSchuleApiError:
-            self._restore_detail_cache(student_id, {})
-            raise
-        return updated
+            last = int(meta.get("last_page", 1))
+            first = int(meta.get("current_page", 1))
+        except (ValueError, TypeError):
+            return {"error": "Invalid pagination"}
+        if last <= first:
+            return response
+        routes = (route_info,) if isinstance(route_info[0], str) else route_info
+        combined = copy.deepcopy(response)
+        for page in range(first + 1, last + 1):
+            page_routes = tuple(
+                (route, {**(params or {}), "page": page}) for route, params in routes
+            )
+            part = await self._request_first_available(page_routes)
+            if _is_error_response(part):
+                return part
+            if not isinstance(part, dict) or not isinstance(part.get("data"), list):
+                return {"error": "Invalid paginated response"}
+            part_meta = part.get("meta")
+            if not isinstance(part_meta, dict) or str(
+                part_meta.get("current_page")
+            ) != str(page):
+                return {"error": "API did not return the requested page"}
+            combined["data"].extend(part["data"])
+        return combined
 
     async def _request_first_available(
         self,
@@ -603,6 +560,8 @@ class BesteSchuleApi:
         """Fetch independent API routes concurrently with the global request limit."""
 
         async def fetch_route(key: str, route_info: Any) -> tuple[str, Any]:
+            if key in ("grades", "finalgrades", "journal_lessons"):
+                return key, await self._request_paginated(route_info)
             return key, await self._request_first_available(route_info)
 
         return dict(
@@ -749,8 +708,6 @@ def _hide_unidentified_grades(data: dict[str, Any]) -> None:
                     "error": "Student ownership could not be verified during rate limit",
                     "rate_limited": True,
                 }
-                if key == "finalgrades":
-                    block["finalgrade_details"] = {}
 
 
 def _filter_overview_for_student(data: dict[str, Any], student: dict[str, Any]) -> None:
@@ -783,43 +740,6 @@ def _filter_overview_for_student(data: dict[str, Any], student: dict[str, Any]) 
                     }
                 else:
                     _filter_data_list(year_data.get(key), student_context)
-    for block in _grade_blocks(data):
-        items = _response_data(block.get("finalgrades"))
-        details = block.get("finalgrade_details")
-        if isinstance(details, dict):
-            ids = (
-                {
-                    str(item["id"])
-                    for item in items
-                    if isinstance(item, dict) and item.get("id") is not None
-                }
-                if isinstance(items, list)
-                else set()
-            )
-            block["finalgrade_details"] = {
-                key: value for key, value in details.items() if key in ids
-            }
-
-
-def _pending_finalgrade_items(block: dict[str, Any]) -> list[dict[str, Any]]:
-    """Return only listed finalgrades whose detail request was throttled."""
-    items = _response_data(block.get("finalgrades"))
-    details = block.get("finalgrade_details")
-    if not isinstance(items, list) or not isinstance(details, dict):
-        return []
-    return [
-        item
-        for item in items
-        if isinstance(item, dict)
-        and item.get("id") is not None
-        and isinstance(detail := details.get(str(item["id"])), dict)
-        and detail.get("rate_limited") is True
-    ]
-
-
-def has_pending_finalgrade_details(data: dict[str, Any]) -> bool:
-    """Check whether the snapshot contains details that can be retried."""
-    return any(_pending_finalgrade_items(block) for block in _grade_blocks(data))
 
 
 def _only_other_students(value: Any, student: dict[str, Any]) -> bool:

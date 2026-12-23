@@ -107,7 +107,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     for coordinator in coordinators:
         _async_update_device_info(hass, entry, coordinator)
-        coordinator.async_start_detail_retries()
     pending.pop(entry.entry_id, None)
     return True
 
@@ -118,9 +117,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         entry, [Platform(platform) for platform in PLATFORMS]
     )
     if unload_ok:
-        coordinators = hass.data[DOMAIN].pop(entry.entry_id)
-        for coordinator in coordinators:
-            await coordinator.async_shutdown()
+        hass.data[DOMAIN].pop(entry.entry_id)
     return unload_ok
 
 

@@ -399,38 +399,16 @@ def _formula_average(
 
 
 def _finalgrade_rules_pending(data: dict[str, Any], subject: str) -> bool:
-    """Only permit local calculations after relevant API rule requests complete."""
+    """A failed list request cannot establish that no API rule exists."""
     finalgrades = data.get("finalgrades")
     items = finalgrades.get("data") if isinstance(finalgrades, dict) else finalgrades
-    if not isinstance(items, list):
-        return True
-    details = data.get("finalgrade_details")
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        if _subject_name(item) not in (subject, None):
-            continue
-        if item.get("id") is None:
-            continue
-        response = details.get(str(item["id"])) if isinstance(details, dict) else None
-        if (
-            not isinstance(response, dict)
-            or response.get("error")
-            or not isinstance(response.get("data"), dict)
-        ):
-            return True
-    return False
+    return not isinstance(items, list)
 
 
 def _subject_calculation_rule(data: dict[str, Any], subject: str) -> str | None:
-    """Return the newest visible finalgrade calculation rule."""
-    details = data.get("finalgrade_details")
-    if not isinstance(details, dict):
-        return None
-
+    """Return the newest student-visible rule directly from the finalgrade list."""
     candidates: list[tuple[int, str]] = []
-    for response in details.values():
-        item = response.get("data") if isinstance(response, dict) else None
+    for item in _data_list(data.get("finalgrades")):
         if not isinstance(item, dict) or _subject_name(item) != subject:
             continue
         rule = item.get("calculation_rule")
@@ -649,7 +627,6 @@ def _grade_year_data(data: dict[str, Any]) -> list[dict[str, Any]]:
         year_data = {
             "grades": item.get("grades"),
             "finalgrades": item.get("finalgrades"),
-            "finalgrade_details": item.get("finalgrade_details"),
             "year": item.get("year"),
         }
         values.append(year_data)

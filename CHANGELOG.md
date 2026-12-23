@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.0-beta.5 - 2026-12-23
+
+- Read calculation rules from the finalgrade list; remove individual detail requests and detail retry logic.
+- Fetch the lesson journal once with legacy routes as fallbacks, preserve day-student requests, cache school metadata and groups daily, batch historical years with weekly expiry and support paginated grade and lesson lists.
+
 ## 1.1.0-beta.4 - 2026-12-23
 
 - Cache final-grade calculation details for at least 24 hours with staggered expiry and retain successful responses on transient errors.
