@@ -306,3 +306,72 @@ def test_percent_sensor_does_not_change_traditional_sensor_units(monkeypatch) ->
     assert percent.native_value == 33.0
     assert percent.native_unit_of_measurement == "%"
     assert grade.unique_id != percent.unique_id
+
+
+def _traditional_grade_data(*values) -> dict:
+    return {
+        "grades": [
+            {"subject": "Mathe", "value": value, "collection": {"type": "So"}}
+            for value in values
+        ],
+        "finalgrades": {"data": []},
+        "finalgrade_details": {},
+    }
+
+
+def test_text_assessments_do_not_block_traditional_average() -> None:
+    data = _traditional_grade_data("4", "3", "-", "bestanden", {"value": "–"})
+    assert sensor._unsupported_grades(data, "Mathe") == []
+    assert sensor._subject_grade_value(data, "Mathe") == 3.5
+
+
+@pytest.mark.parametrize("value", ["62", "1 von 10", "60%", {"value": "7"}, True])
+def test_ambiguous_values_still_block_traditional_average(value) -> None:
+    data = _traditional_grade_data("4", "3", "-", value)
+    assert sensor._unsupported_grades(data, "Mathe") == [value]
+    assert sensor._subject_grade_value(data, "Mathe") is None
+
+
+@pytest.mark.parametrize("response", [None, {"error": "HTTP 429"}, {"data": None}])
+def test_wait_for_finalgrade_details_before_using_local_formula(response) -> None:
+    data = _traditional_grade_data("4", "3")
+    data["finalgrades"]["data"] = [{"id": 42, "subject": "Mathe"}]
+    if response is not None:
+        data["finalgrade_details"]["42"] = response
+    coordinator = SimpleNamespace(data=data, unique_id_prefix=lambda entry: entry)
+    entry = SimpleNamespace(entry_id="test", options={})
+    grade = sensor.BesteSchuleGradeAverageSensor(entry, coordinator, "Mathe")
+
+    assert grade.native_value is None
+    assert grade.extra_state_attributes["calculation_rule_source"] == "pending"
+    data["finalgrade_details"]["42"] = {
+        "data": {
+            "subject": "Mathe",
+            "calculation_for": "student",
+            "calculation_rule": "0.5*So_sum/So_count+0.5*Ka_sum/Ka_count",
+        }
+    }
+    assert grade.native_value is None  # The API rule requires a classwork grade.
+    assert grade.extra_state_attributes["calculation_rule_source"] == "api"
+
+
+def test_finalgrade_list_error_blocks_fallback_but_not_other_successes() -> None:
+    data = _traditional_grade_data("4", "3")
+    data["finalgrades"] = {"error": "HTTP 429"}
+    assert sensor._subject_grade_value(data, "Mathe") is None
+    data["finalgrades"] = [{"id": 42, "subject": "Sport"}]
+    assert sensor._subject_grade_value(data, "Mathe") == 3.5
+
+
+def test_successful_rule_lookup_without_rule_allows_fallback() -> None:
+    data = _traditional_grade_data("4", "3")
+    data["finalgrades"] = [{"id": 42, "subject": "Mathe"}]
+    data["finalgrade_details"]["42"] = {"data": {"subject": "Mathe"}}
+    assert sensor._subject_grade_value(data, "Mathe") == 3.5
+
+
+def test_direct_api_average_remains_authoritative_during_detail_error() -> None:
+    data = _traditional_grade_data("4", "3")
+    data["finalgrades"] = [{"id": 42, "subject": "Mathe", "value_calc": "3"}]
+    data["finalgrade_details"]["42"] = {"error": "HTTP 429"}
+    assert sensor._subject_grade_value(data, "Mathe") == 3.0
