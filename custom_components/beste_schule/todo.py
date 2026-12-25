@@ -140,12 +140,23 @@ class BesteSchuleHomeworkTodoList(
         now = dt_util.now()
         entries = _homework_entries(
             self.coordinator.data,
-            now - timedelta(days=30),
-            now + timedelta(days=90),
+            now,
+            now + timedelta(days=91),
         )
         changed = False
+        # Keep legacy Home Assistant UIDs so existing completion flags survive.
+        by_key = {
+            item["key"]: uid
+            for uid, item in self._history.items()
+            if isinstance(item.get("key"), str)
+        }
         for entry in entries:
-            uid = _uid_from_key(entry["key"])
+            key = entry["key"]
+            uid = by_key.get(key)
+            if uid is None:
+                uid = by_key.get(entry.get("legacy_key"), _uid_from_key(key))
+                by_key.pop(entry.get("legacy_key"), None)
+                by_key[key] = uid
             history_entry = _entry_to_history(entry)
             if self._history.get(uid) != history_entry:
                 self._history[uid] = history_entry

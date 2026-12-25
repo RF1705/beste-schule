@@ -1430,13 +1430,16 @@ def _homework_entries(
                 if event_end <= start_date.date() or event_start >= end_date.date():
                     continue
 
-                key = _homework_event_key(note, note_date, title, description)
+                legacy_key = _homework_event_key(note, note_date, title, description)
+                note_id = note.get("id")
+                key = f"note:{note_id}" if note_id not in (None, "") else legacy_key
                 if key in seen:
                     continue
                 seen.add(key)
                 entries.append(
                     {
                         "key": key,
+                        "legacy_key": legacy_key,
                         "title": title,
                         "date": event_start,
                         "location": school_name,
@@ -1559,7 +1562,7 @@ def _exam_events(
             )
         )
 
-    events.sort(key=lambda event: _event_sort_value(event.start))
+    events.sort(key=lambda event: _event_sort_value(event.start).replace(tzinfo=None))
     return events
 
 
@@ -1862,9 +1865,109 @@ class BesteSchuleAbsenceCalendar(
         return _absence_events(self.coordinator.data, start_date, end_date)
 
 
-class BesteSchuleHomeworkCalendar(
+def _journal_event_from_storage(item: dict[str, Any]) -> CalendarEvent | None:
+    """Preserve all-day dates separately from timed lessons."""
+    if isinstance(item.get("start"), str) and len(item["start"]) == 10:
+        try:
+            return CalendarEvent(
+                summary=item["summary"],
+                start=date.fromisoformat(item["start"]),
+                end=date.fromisoformat(item["end"]),
+                location=item.get("location"),
+                description=item.get("description"),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+    return _event_from_storage(item)
+
+
+class _JournalCalendar(
     CoordinatorEntity[BesteSchuleDataUpdateCoordinator], CalendarEntity
 ):
+    """Keep local journal snapshots independently of the optional to-do list."""
+
+    _events = staticmethod(_homework_events)
+
+    async def async_added_to_hass(self) -> None:
+        """Restore past days before merging the current API window."""
+        self._journal_store = Store(
+            self.hass, 1, f"{DOMAIN}_{self._attr_unique_id}_history"
+        )
+        stored = await self._journal_store.async_load()
+        self._journal = (
+            [
+                item
+                for item in stored
+                if isinstance(item, dict) and isinstance(item.get("start"), str)
+            ]
+            if isinstance(stored, list)
+            else []
+        )
+        await super().async_added_to_hass()
+        self._refresh_journal()
+
+    def _handle_coordinator_update(self) -> None:
+        self._refresh_journal()
+        super()._handle_coordinator_update()
+
+    def _refresh_journal(self) -> None:
+        """Replace only the live window, retaining the last successful snapshot on errors."""
+        data = self.coordinator.data
+        if not self.coordinator.last_update_success or not data:
+            return
+        if not any(
+            isinstance(data.get(key), list)
+            or (
+                isinstance(data.get(key), dict)
+                and "error" not in data[key]
+                and isinstance(data[key].get("data"), list)
+            )
+            for key in _exam_source_keys(data)
+        ):
+            return
+        now = dt_util.now()
+        today = now.date().isoformat()
+        cutoff = (now.date() - timedelta(days=365)).isoformat()
+        journal = [
+            item for item in self._journal if cutoff <= item["start"][:10] < today
+        ]
+        journal.extend(
+            _event_to_storage(event)
+            for event in self._events(data, now, now + timedelta(days=91))
+        )
+        if journal != self._journal:
+            self._journal = journal
+            self._journal_store.async_delay_save(lambda: self._journal, 1)
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Return device information."""
+        return besteschule_device_info(self._entry, self.coordinator.data)
+
+    @property
+    def event(self) -> CalendarEvent | None:
+        """Return the current or next upcoming event."""
+        now = dt_util.now()
+        return next(iter(self._in_range(now, now + timedelta(days=91))), None)
+
+    def _in_range(self, start: datetime, end: datetime) -> list[CalendarEvent]:
+        first = start.date().isoformat()
+        last = end.date().isoformat()
+        return [
+            event
+            for item in getattr(self, "_journal", [])
+            if first <= item["start"][:10] < last
+            and (event := _journal_event_from_storage(item)) is not None
+        ]
+
+    async def async_get_events(
+        self, hass: HomeAssistant, start_date: datetime, end_date: datetime
+    ) -> list[CalendarEvent]:
+        """Read both past and upcoming events without extra requests."""
+        return self._in_range(start_date, end_date)
+
+
+class BesteSchuleHomeworkCalendar(_JournalCalendar):
     """Calendar for visible beste.schule homework entries."""
 
     _attr_has_entity_name = True
@@ -1881,35 +1984,13 @@ class BesteSchuleHomeworkCalendar(
         )
         self._entry = entry
 
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Return device information."""
-        return besteschule_device_info(self._entry, self.coordinator.data)
 
-    @property
-    def event(self) -> CalendarEvent | None:
-        """Return the current or next upcoming event."""
-        now = dt_util.now()
-        events = _homework_events(self.coordinator.data, now, now + timedelta(days=60))
-        return events[0] if events else None
-
-    async def async_get_events(
-        self,
-        hass: HomeAssistant,
-        start_date: datetime,
-        end_date: datetime,
-    ) -> list[CalendarEvent]:
-        """Return calendar events within a datetime range."""
-        return _homework_events(self.coordinator.data, start_date, end_date)
-
-
-class BesteSchuleExamCalendar(
-    CoordinatorEntity[BesteSchuleDataUpdateCoordinator], CalendarEntity
-):
+class BesteSchuleExamCalendar(_JournalCalendar):
     """Calendar for visible beste.schule classwork entries."""
 
     _attr_has_entity_name = True
     _attr_translation_key = "exams"
+    _events = staticmethod(_exam_events)
 
     def __init__(
         self,
@@ -1919,27 +2000,6 @@ class BesteSchuleExamCalendar(
         super().__init__(coordinator)
         self._attr_unique_id = f"{coordinator.unique_id_prefix(entry.entry_id)}_exams"
         self._entry = entry
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Return device information."""
-        return besteschule_device_info(self._entry, self.coordinator.data)
-
-    @property
-    def event(self) -> CalendarEvent | None:
-        """Return the current or next upcoming event."""
-        now = dt_util.now()
-        events = _exam_events(self.coordinator.data, now, now + timedelta(days=90))
-        return events[0] if events else None
-
-    async def async_get_events(
-        self,
-        hass: HomeAssistant,
-        start_date: datetime,
-        end_date: datetime,
-    ) -> list[CalendarEvent]:
-        """Return calendar events within a datetime range."""
-        return _exam_events(self.coordinator.data, start_date, end_date)
 
 
 class BesteSchuleNoticeCalendar(
