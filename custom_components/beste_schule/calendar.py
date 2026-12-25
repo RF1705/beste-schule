@@ -1638,31 +1638,23 @@ def _exam_source_keys(data: dict[str, Any]) -> tuple[str, ...]:
 
 def _is_exam_note(note: dict[str, Any]) -> bool:
     """Return whether a journal note looks like classwork or an exam."""
-    if _is_homework_note(note):
-        return False
-    note_type = (_note_type_name(note) or "").strip().lower()
-    if note_type in ("ka", "lk", "wü", "tü", "wue", "tue"):
-        return True
-    description = (_extract_text(note.get("description")) or "").casefold()
-    text = f"{note_type} {description}"
-    markers = (
-        "klassenarbeit",
-        "leistungskontrolle",
-        " lk",
-        "lk ",
-        "kurztest",
-        "test",
-        "arbeit",
-        "exam",
-        "classwork",
-        "wissensüberprüfung",
-        "wissensueberpruefung",
-        "tägliche übung",
-        "taegliche uebung",
+    note_type = (_note_type_name(note) or "").strip().casefold()
+    if note_type in ("", "sonstiges", "sonstige", "allgemein", "notiz", "hinweis"):
+        if _is_homework_note(note):
+            return False
+        text = (_extract_text(note.get("description")) or "").casefold()
+    else:
+        # A specific type takes precedence over incidental mentions in the text.
+        text = note_type
+
+    return bool(
+        re.search(
+            r"\b(?:ka|lk|wü|tü|wue|tue|klassenarbeit|leistungskontrolle|kurztest|"
+            r"test|arbeit|exam|classwork|wissensüberprüfung|wissensueberpruefung|"
+            r"tägliche\s+übung|taegliche\s+uebung)\b",
+            text,
+        )
     )
-    abbreviations = {"wü", "tü", "wue", "tue"}
-    words = set(re.findall(r"[^\W\d_]+", text))
-    return bool(abbreviations & words) or any(marker in text for marker in markers)
 
 
 def _note_type_name(note: dict[str, Any]) -> str | None:
