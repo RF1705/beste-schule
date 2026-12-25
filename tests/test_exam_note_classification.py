@@ -31,3 +31,20 @@ def test_homework_with_exam_mention_is_not_exam() -> None:
 
 def test_exam_abbreviation_is_not_matched_inside_other_words() -> None:
     assert not _is_exam_note({"type": "Sonstiges", "description": "Tür öffnen"})
+
+
+@pytest.mark.parametrize("kind", [{"name": "Stundenthema"}, "Exkursion", "HA"])
+def test_specific_non_exam_type_ignores_description(kind) -> None:
+    assert not _is_exam_note({"type": kind, "description": "Test und Arbeit"})
+
+
+@pytest.mark.parametrize("kind", [None, "", "Sonstiges", {"name": "Notiz"}])
+def test_generic_type_uses_whole_words(kind) -> None:
+    assert _is_exam_note({"type": kind, "description": "Mathe (LK): Test!"})
+    assert not _is_exam_note({"type": kind, "description": "Gruppenarbeit, Testphase"})
+
+
+def test_exam_type_wins_over_homework_mention() -> None:
+    assert _is_exam_note(
+        {"type": {"name": "Klassenarbeit"}, "description": "Keine Hausaufgaben"}
+    )

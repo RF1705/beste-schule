@@ -193,6 +193,12 @@ async def test_setup_snapshot_avoids_redundant_student_requests() -> None:
     student = {"id": 1}
     data = await api.fetch_overview(student, {"data": [student]})
     assert data["selected_student"] == student
+    from datetime import timedelta
+    from custom_components.beste_schule.api import dt_util
+
+    today = dt_util.now().date()
+    params = api._request_routes.await_args.args[0]["journal_lessons"][1]
+    assert params["filter[range]"] == f"{today},{today + timedelta(days=90)}"
     api.fetch_students.assert_not_awaited()
 
 

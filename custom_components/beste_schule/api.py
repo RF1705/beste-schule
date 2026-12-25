@@ -180,8 +180,8 @@ class BesteSchuleApi:
         data: dict[str, Any] = {}
         substitution_range_start = dt_util.now().date() - timedelta(days=7)
         substitution_range_end = dt_util.now().date() + timedelta(days=60)
-        homework_range_start = dt_util.now().date() - timedelta(days=30)
-        homework_range_end = dt_util.now().date() + timedelta(days=90)
+        homework_range_start = dt_util.now().date()
+        homework_range_end = homework_range_start + timedelta(days=90)
 
         async def resolve_students() -> Any:
             # Reuse the freshly verified setup snapshot only on first refresh.

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.0-beta.6 - 2026-12-26
+
+- Fetch journal lessons from today through day 90 and keep up to 365 days of local homework and exam calendar history. Previously imported tasks remain available.
+- Track homework by note ID and preserve completion when matching existing tasks.
+- Use specific note types for exams and match whole words in descriptions only for generic or missing types.
+
 ## 1.1.0-beta.5 - 2026-12-23
 
 - Read calculation rules from the finalgrade list; remove individual detail requests and detail retry logic.

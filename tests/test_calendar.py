@@ -147,3 +147,72 @@ def test_lesson_events_keep_untyped_lessons() -> None:
         (datetime(2026, 8, 17).date(), "Mathematik"),
         (datetime(2026, 8, 24).date(), "Mathematik"),
     ]
+
+
+def _lesson(day, kind, text):
+    return {
+        "date": day.date().isoformat(),
+        "notes": [{"id": 42, "type": kind, "description": text}],
+    }
+
+
+def test_homework_migrates_completed_uid_and_updates_by_id(monkeypatch):
+    from custom_components.beste_schule import todo
+
+    now = datetime(2026, 12, 26, 12, tzinfo=ZoneInfo("Europe/Berlin"))
+    monkeypatch.setattr(calendar.dt_util, "now", lambda: now)
+    data = {"journal_lessons": {"data": [_lesson(now, "HA", "Seite 1")]}}
+    entry = calendar._homework_entries(data, now, now + timedelta(days=1))[0]
+    entry["key"] = entry.pop("legacy_key")
+    uid = todo._uid_from_key(entry["key"])
+    entity = object.__new__(todo.BesteSchuleHomeworkTodoList)
+    entity.coordinator = SimpleNamespace(data=data)
+    entity._history = {uid: todo._entry_to_history(entry)}
+    entity._completed_uids = {uid}
+    assert entity._merge_current_entries()
+    entity._history[uid] = todo._stored_entry(
+        todo._entry_to_storage(entity._history[uid])
+    )
+    data["journal_lessons"]["data"] = [
+        _lesson(now + timedelta(days=90), "HA", "Seite 2"),
+        _lesson(now - timedelta(days=1), "HA", "Alt"),
+    ]
+    assert entity._merge_current_entries()
+    assert not entity._merge_current_entries()
+    data.clear()
+    (item,) = entity.todo_items
+    assert item.uid == uid and item.status == todo.COMPLETE
+    assert item.description == "Seite 2"
+    assert item.due == now.date() + timedelta(days=90)
+
+
+def test_journal_preserves_previous_day_and_skips_failed_refresh(monkeypatch):
+    now = datetime(2026, 12, 26, 12, tzinfo=ZoneInfo("Europe/Berlin"))
+    monkeypatch.setattr(calendar.dt_util, "now", lambda: now)
+    for cls, kind in [
+        (calendar.BesteSchuleHomeworkCalendar, "HA"),
+        (calendar.BesteSchuleExamCalendar, "KA"),
+    ]:
+        entity = object.__new__(cls)
+        entity._journal = []
+        entity._journal_store = Mock()
+        data = {
+            "journal_lessons": {
+                "data": [
+                    _lesson(now, kind, "Heute"),
+                    _lesson(now - timedelta(days=1), kind, "Alt"),
+                ]
+            }
+        }
+        entity.coordinator = SimpleNamespace(data=data, last_update_success=True)
+        entity._refresh_journal()
+        assert entity.event.start == now.date()
+        data["journal_lessons"] = {"error": "429"}
+        entity._refresh_journal()
+        entity._journal_store.async_delay_save.assert_called_once()
+        now += timedelta(days=1)
+        data["journal_lessons"] = {"data": []}
+        entity._refresh_journal()
+        assert entity.event is None
+        (past,) = entity._in_range(now - timedelta(days=3), now)
+        assert past.start == now.date() - timedelta(days=1)
