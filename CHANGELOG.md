@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.0 - 2026-12-26
+
+- Promote beta 6 to stable with improved student assignment, percentage grading, optional grade tendencies and a grade fingerprint for automations.
+- Reduce API traffic, respect rate limits and improve homework and exam detection.
+- Upgrade note: local homework and exam calendar history starts with beta 6 or the stable update. Previously displayed past events may disappear once. Existing to-do items are retained.
+
 ## 1.1.0-beta.6 - 2026-12-26
 
 - Fetch journal lessons from today through day 90 and keep up to 365 days of local homework and exam calendar history. Previously imported tasks remain available.
