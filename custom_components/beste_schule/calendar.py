@@ -1718,12 +1718,16 @@ class BesteSchuleTimetableCalendar(
             f"{DOMAIN}_{unique_prefix}_timetable_history",
         )
         self._history_save_pending = False
+        self._history_loaded = False
 
     async def async_added_to_hass(self) -> None:
-        """Load frozen timetable history."""
-        await super().async_added_to_hass()
+        """Load frozen timetable history before publishing entity state."""
         stored = await self._store.async_load()
-        cache: dict[str, CalendarEvent] = {}
+        # Other timetable entities can already have captured lessons. Persisted
+        # snapshots take precedence over newly generated versions of those slots.
+        cache: dict[str, CalendarEvent] = dict(
+            getattr(self.coordinator, "timetable_event_cache", {})
+        )
         if isinstance(stored, dict):
             for key, value in stored.items():
                 if not isinstance(key, str) or not isinstance(value, dict):
@@ -1740,7 +1744,9 @@ class BesteSchuleTimetableCalendar(
             now.replace(hour=0, minute=0, second=0, microsecond=0),
             now + timedelta(days=TIMETABLE_CACHE_DAYS),
         )
+        self._history_loaded = True
         await self._async_save_history()
+        await super().async_added_to_hass()
 
     def _handle_coordinator_update(self) -> None:
         """Snapshot today's timetable and persist newly finished lessons."""
@@ -1784,7 +1790,8 @@ class BesteSchuleTimetableCalendar(
     def _schedule_history_save(self) -> None:
         """Schedule persistence from synchronous entity callbacks."""
         if (
-            self._history_save_pending
+            not self._history_loaded
+            or self._history_save_pending
             or self.coordinator.timetable_history_generation
             == self.coordinator.timetable_history_saved_generation
         ):
@@ -1805,6 +1812,8 @@ class BesteSchuleTimetableCalendar(
 
     async def _async_save_history(self) -> None:
         """Persist frozen timetable history."""
+        if not self._history_loaded:
+            return
         generation = self.coordinator.timetable_history_generation
         if generation == self.coordinator.timetable_history_saved_generation:
             return
