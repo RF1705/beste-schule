@@ -81,6 +81,7 @@ class BesteSchuleHomeworkTodoList(
         self._completed_uids: set[str] = set()
         self._history: dict[str, dict[str, Any]] = {}
         self._history_save_pending = False
+        self._history_loaded = False
         self._store = Store(
             coordinator.hass,
             STORE_VERSION,
@@ -94,7 +95,6 @@ class BesteSchuleHomeworkTodoList(
 
     async def async_added_to_hass(self) -> None:
         """Load locally completed and cached homework items."""
-        await super().async_added_to_hass()
         stored = await self._store.async_load()
         if isinstance(stored, list):
             self._completed_uids = {uid for uid in stored if isinstance(uid, str)}
@@ -106,8 +106,10 @@ class BesteSchuleHomeworkTodoList(
                 if isinstance(uid, str) and stored_entry is not None:
                     history[uid] = stored_entry
             self._history = history
+        self._history_loaded = True
         if self._merge_current_entries():
             await self._async_save_history()
+        await super().async_added_to_hass()
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -117,6 +119,8 @@ class BesteSchuleHomeworkTodoList(
     @property
     def todo_items(self) -> list[TodoItem]:
         """Return homework as to-do items."""
+        if not self._history_loaded:
+            return []
         if self._merge_current_entries():
             self._schedule_history_save()
         active_uids = set(self._history)
@@ -137,6 +141,8 @@ class BesteSchuleHomeworkTodoList(
 
     def _merge_current_entries(self) -> bool:
         """Merge currently visible API homework into the local history."""
+        if not self._history_loaded:
+            return False
         now = dt_util.now()
         entries = _homework_entries(
             self.coordinator.data,
@@ -195,7 +201,7 @@ class BesteSchuleHomeworkTodoList(
 
     def _schedule_history_save(self) -> None:
         """Schedule a history save without awaiting from sync properties."""
-        if self._history_save_pending:
+        if self._history_save_pending or not self._history_loaded:
             return
         self._history_save_pending = True
         self.hass.async_create_task(self._async_save_history())
@@ -203,6 +209,8 @@ class BesteSchuleHomeworkTodoList(
     async def _async_save_history(self) -> None:
         """Persist locally cached homework items."""
         self._history_save_pending = False
+        if not self._history_loaded:
+            return
         await self._history_store.async_save(
             {uid: _entry_to_storage(entry) for uid, entry in self._history.items()}
         )

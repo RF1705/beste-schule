@@ -167,6 +167,7 @@ def test_homework_migrates_completed_uid_and_updates_by_id(monkeypatch):
     uid = todo._uid_from_key(entry["key"])
     entity = object.__new__(todo.BesteSchuleHomeworkTodoList)
     entity.coordinator = SimpleNamespace(data=data)
+    entity._history_loaded = True
     entity._history = {uid: todo._entry_to_history(entry)}
     entity._completed_uids = {uid}
     assert entity._merge_current_entries()

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.1 - 2026-12-27
+
+- Fix local homework to-do and timetable history being overwritten during Home Assistant startup or config-entry reload (#19).
+- Restore stored history before publishing entity state, preserve completed homework and existing frozen lessons, and prevent premature history writes.
+- Thanks to @mtisat1 for the detailed report, analysis and tested fix proposal.
+
 ## 1.1.0 - 2026-12-26
 
 - Promote beta 6 to stable with improved student assignment, percentage grading, optional grade tendencies and a grade fingerprint for automations.
